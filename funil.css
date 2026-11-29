@@ -1,0 +1,58 @@
+/* funil.css — complementa o style.css (que não muda) com o funil de 8 etapas, campos digitáveis, anexos e arquivos de Projetos (app 2.0) */
+
+/* campos de texto digitáveis (observações, requisitos etc.) */
+textarea {
+  width: 100%; min-height: 84px; padding: 10px 12px; font: inherit; font-size: 16px; color: var(--texto);
+  background: #fff; border: 1px solid var(--linha); border-radius: 10px; resize: vertical;
+}
+textarea:focus { outline: 2px solid var(--verde); outline-offset: 1px; }
+.voz-info { margin-top: 4px; }
+
+/* funil: tela inicial */
+.funil-titulo { font-weight: 700; color: var(--verde-escuro); margin-top: 16px; }
+.funil-grade { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.etapa-card {
+  position: relative; display: grid; gap: 4px; align-content: start; text-align: left; min-height: 96px; padding: 12px 14px;
+  background: var(--card); border: 1px solid var(--linha); border-radius: var(--raio); font: inherit; color: var(--texto);
+}
+.etapa-card:active { background: var(--verde-claro); }
+.etapa-card.vazia { opacity: .72; }
+.etapa-num { font-size: 12px; color: var(--suave); font-weight: 700; letter-spacing: .02em; }
+.etapa-nome { font-weight: 700; word-break: break-word; padding-right: 36px; }
+.etapa-cont { position: absolute; right: 12px; top: 10px; min-width: 32px; padding: 2px 8px; text-align: center; border-radius: 999px; background: var(--verde); color: #fff; font-weight: 800; font-size: 15px; font-variant-numeric: tabular-nums; }
+.etapa-card.vazia .etapa-cont { background: #c7d0c9; }
+.etapa-sub { font-size: 12px; color: var(--ambar); font-weight: 600; }
+.etapa-card.sem-etapa { width: 100%; min-height: 56px; margin-top: 10px; border-style: dashed; border-color: var(--ambar); }
+.etapa-cabecalho { display: flex; flex-direction: column; gap: 2px; padding: 4px 2px; font-size: 18px; }
+.card.grupo h2 { text-transform: none; font-size: 16px; letter-spacing: 0; }
+.vazio.pequeno { padding: 12px 8px; font-size: 14px; }
+
+/* ficha */
+.ficha-acoes { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.ficha-acoes .btn { flex: 1 1 140px; }
+.linha-acao.aviso { border-top: 1px solid #cfe0f3; }
+.card.em-andamento .linha-acao { cursor: default; }
+
+/* valor com custo por hectare */
+.prefixo { display: flex; align-items: center; gap: 8px; }
+.prefixo > span { font-weight: 700; color: var(--suave); }
+.prefixo input { flex: 1; }
+.ha-linha { margin-top: 4px; font-size: 14px; color: var(--suave); font-variant-numeric: tabular-nums; }
+.ha-linha.ok { color: var(--verde-escuro); font-weight: 600; }
+.msg-erro, .ha-linha.msg-erro { color: var(--alerta); }
+
+/* coordenada digitada */
+.campo.coord { border-top: 1px solid #edf1ee; margin-top: 8px; }
+
+/* anexos (KML/KMZ, fotos, proposta) */
+.anexos { display: grid; gap: 8px; margin-top: 8px; }
+.anexo { display: flex; align-items: center; gap: 10px; padding: 8px; border: 1px solid var(--linha); border-radius: 10px; background: #fafcfa; }
+.anexo .mini { width: 52px; height: 52px; flex: none; border-radius: 8px; object-fit: cover; background: #eef1ef; }
+.anexo .mini.ico { display: flex; align-items: center; justify-content: center; font-size: 26px; }
+.anexo-txt { flex: 1; min-width: 0; }
+.anexo-nome { font-weight: 600; word-break: break-word; font-size: 14px; }
+
+/* arquivos de Projetos (baixados para o aparelho) */
+.entrega-linha { display: grid; gap: 4px; padding: 8px 0; border-top: 1px solid #edf1ee; }
+.entrega-linha:first-of-type { border-top: 0; }
+.entrega-nome { font-weight: 600; word-break: break-word; }
