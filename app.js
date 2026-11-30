@@ -1,1406 +1,1575 @@
-/* CRM Irrigação · Administrador e Escritório — aplicativo único (PWA). Toda a tela é montada com textContent: nenhum dado da planilha vira HTML. */
+/* app.js — CRM Copasul · app do vendedor 2.0 (PWA, funciona sem sinal)
+ * Fluxo: tela inicial = funil de 8 etapas com a carteira do vendedor → escolhe a etapa → cria um negócio (Prospecção) ou avança/atualiza/reativa
+ * um negócio → formulário da etapa (voz OU digitação, GPS ou coordenada manual, KML/KMZ e fotos comprimidas, proposta) → salva → envia quando
+ * houver sinal. Os arquivos que a engenharia entregou (Projetos) são baixados para o aparelho e abrem sem internet.
+ * O aparelho se atualiza sozinho com o escritório (status, textos, carteira, avisos e arquivos de Projetos). Sem vídeo. */
 (function () {
   'use strict';
-  var L = window.Logica;
-  var VERSAO_APP = '1.2.0';
-  var CH_CFG = 'crm_adm_cfg', CH_FEED = 'crm_adm_feed';
-  var MAX_LOTE = 50;
+  const L = window.Logic;
+  const $ = (s, r) => (r || document).querySelector(s);
 
-  var S = {
-    cfg: null, dados: null, visitas: [], defs: { campos: [], ident: [], motivos_por_etapa: {}, etapas: [] },
-    filtro: { status: 'Pendente', vendedor: '', busca: '' }, sel: {},
-    offline: false, carregando: false, ocupado: false, ultimaCarga: 0, idsVistos: null,
-    aberta: null, editando: false, lixeiraN: 0, camadaDetalhe: null,
-    aba: 'visitas', perfil: '', extras: {},
-    negocios: [], negInfo: { total: 0, truncado: false, etapas: [] }, negFiltro: { busca: '', vendedor: '', etapa: '' }, negLimite: 100,
-    negociosVelhos: false, carregandoNeg: false, fichaId: null, ficha: null,
-    selNeg: {}, ajustesEnviados: {},
+  /* ---------- helper de DOM ---------- */
+  function h(tag, attrs) {
+    const el = document.createElement(tag);
+    if (attrs) {
+      Object.keys(attrs).forEach((k) => {
+        const v = attrs[k];
+        if (v === null || v === undefined || v === false) return;
+        if (k === 'class') el.className = v;
+        else if (k === 'text') el.textContent = v;
+        else if (k === 'value') el.value = v;
+        else if (k.slice(0, 2) === 'on') el.addEventListener(k.slice(2), v);
+        else if (v === true) el.setAttribute(k, '');
+        else el.setAttribute(k, v);
+      });
+    }
+    Array.prototype.slice.call(arguments, 2).flat(Infinity).forEach((f) => {
+      if (f === null || f === undefined || f === false) return;
+      el.append(f.nodeType ? f : document.createTextNode(String(f)));
+    });
+    return el;
+  }
+  /** Troca o conteúdo de uma tela ignorando itens nulos (replaceChildren escreveria a palavra "null"). */
+  function montar(raiz) { raiz.replaceChildren(...Array.prototype.slice.call(arguments, 1).filter((x) => x)); }
+
+  /* ---------- estado ---------- */
+  const S = {
+    vendedor: '', vendedores: [], endpoint: '', token: '',
+    tela: 'funil', etapaTela: '', fichaId: '', fichaDe: 'lista', visitaDe: 'funil', draft: null, registros: [],
+    srv: { negocios: [], visitas: [], meta: null }, lista: [],
+    avisos: [], vistos: {}, entregas: {}, baixando: false, baixaErro: '',
+    filtro: { busca: '', municipio: '', etapa: '', vencidas: false },
+    sync: { rodando: false, erro: '', aviso: '', ultimaTentativa: 0 },
+    histAberto: '',
+    gps: { status: 'idle', best: null, watchId: null, timer: null },
+    rec: null, enviando: false, instalar: null,
+  };
+  const novoDraft = () => ({
+    negocioSel: '', destino: '', valores: {}, digitado: {}, texto: { cliente: '', fazenda: '', municipio: '', telefone: '' }, audios: {}, pdf: null, anexos: [],
+    coordManual: '', presenca: 'local', telefoneInicial: '',
+  });
+  const temOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+
+  /* ---------- negócios do aparelho = carteira do escritório + o que foi feito aqui e ainda não voltou ---------- */
+  const negocioPorId = (id) => S.lista.find((n) => n.id === id) || null;
+  const srvVisitasPorId = () => { const m = {}; S.srv.visitas.forEach((v) => { m[v.id] = v; }); return m; };
+  function recomputar() { S.lista = L.unirNegocios(S.registros, S.srv.negocios, S.srv.visitas); }
+
+  /* ---------- configuração local ---------- */
+  const CFG_KEY = 'crmcopasul.cfg';
+  function lerCfg() { try { return JSON.parse(localStorage.getItem(CFG_KEY) || '{}'); } catch (e) { return {}; } }
+  function gravarCfg() {
+    try { localStorage.setItem(CFG_KEY, JSON.stringify({ vendedor: S.vendedor, endpoint: S.endpoint, token: S.token, vendedores: S.vendedores })); } catch (e) { /* sem storage */ }
+  }
+  const b64uEnc = (s) => btoa(unescape(encodeURIComponent(s))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const b64uDec = (s) => decodeURIComponent(escape(atob(s.replace(/-/g, '+').replace(/_/g, '/'))));
+  function aplicarLinkConfig() {
+    const m = location.hash.match(/#cfg=([^&]+)/);
+    if (!m) return false;
+    try {
+      const o = JSON.parse(b64uDec(m[1]));
+      if (o.endpoint) S.endpoint = o.endpoint;
+      if (o.token) S.token = o.token;
+      if (o.vendedor) S.vendedor = o.vendedor;
+      if (Array.isArray(o.vendedores)) S.vendedores = o.vendedores;
+      gravarCfg();
+      history.replaceState(null, '', location.pathname + location.search);
+      return true;
+    } catch (e) { return false; }
+  }
+
+  /* ---------- banco local (IndexedDB) ----------
+   * v1: registros (visitas feitas aqui), arquivos (áudios/PDF/anexos), rascunho.
+   * v2: negocios + visitas_srv + meta = a carteira que veio do escritório (substituída inteira a cada atualização);
+   *     meta também guarda 'avisos' e 'avisos_vistos'.
+   * v3: entregaveis = arquivos que a engenharia entregou (chave "negocio/slot"), guardados para abrir sem sinal. */
+  const DB = {
+    _db: null,
+    abrir() {
+      if (this._db) return this._db;
+      this._db = new Promise((res, rej) => {
+        const r = indexedDB.open('crm-copasul', 3);
+        r.onupgradeneeded = () => {
+          const db = r.result;
+          if (!db.objectStoreNames.contains('registros')) db.createObjectStore('registros', { keyPath: 'id' });
+          if (!db.objectStoreNames.contains('arquivos')) db.createObjectStore('arquivos', { keyPath: 'chave' }).createIndex('registro', 'registroId');
+          if (!db.objectStoreNames.contains('rascunho')) db.createObjectStore('rascunho');
+          if (!db.objectStoreNames.contains('negocios')) db.createObjectStore('negocios', { keyPath: 'id' });
+          if (!db.objectStoreNames.contains('visitas_srv')) db.createObjectStore('visitas_srv', { keyPath: 'id' });
+          if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta');
+          if (!db.objectStoreNames.contains('entregaveis')) db.createObjectStore('entregaveis', { keyPath: 'chave' });
+        };
+        r.onsuccess = () => res(r.result);
+        r.onerror = () => rej(r.error);
+      });
+      return this._db;
+    },
+    async _tx(stores, modo, fn) {
+      const db = await this.abrir();
+      return new Promise((res, rej) => {
+        const t = db.transaction(stores, modo);
+        let out;
+        try { out = fn(t); } catch (e) { rej(e); return; }
+        t.oncomplete = () => res(out && out.result !== undefined ? out.result : undefined);
+        t.onerror = () => rej(t.error);
+        t.onabort = () => rej(t.error || new Error('transação cancelada'));
+      });
+    },
+    put(store, val, key) { return this._tx(store, 'readwrite', (t) => (key !== undefined ? t.objectStore(store).put(val, key) : t.objectStore(store).put(val))); },
+    get(store, key) { return this._tx(store, 'readonly', (t) => t.objectStore(store).get(key)); },
+    apagar(store, key) { return this._tx(store, 'readwrite', (t) => t.objectStore(store).delete(key)); },
+    todos(store) { return this._tx(store, 'readonly', (t) => t.objectStore(store).getAll()); },
+    todosRegistros() { return this.todos('registros'); },
+    arquivosDoRegistro(id) { return this._tx('arquivos', 'readonly', (t) => t.objectStore('arquivos').index('registro').getAll(id)); },
+    salvarRegistro(reg, arqs) {
+      return this._tx(['registros', 'arquivos'], 'readwrite', (t) => {
+        t.objectStore('registros').put(reg);
+        arqs.forEach((a) => t.objectStore('arquivos').put(a));
+      });
+    },
+    /** Apaga só os áudios/PDF/anexos do registro (o registro e os textos ficam). */
+    limparArquivos(id) {
+      return this._tx('arquivos', 'readwrite', (t) => {
+        const rq = t.objectStore('arquivos').index('registro').openKeyCursor(IDBKeyRange.only(id));
+        rq.onsuccess = () => { const c = rq.result; if (c) { t.objectStore('arquivos').delete(c.primaryKey); c.continue(); } };
+      });
+    },
+    excluirRegistro(id) {
+      return this._tx(['registros', 'arquivos'], 'readwrite', (t) => {
+        t.objectStore('registros').delete(id);
+        const rq = t.objectStore('arquivos').index('registro').openKeyCursor(IDBKeyRange.only(id));
+        rq.onsuccess = () => { const c = rq.result; if (c) { t.objectStore('arquivos').delete(c.primaryKey); c.continue(); } };
+      });
+    },
+    /** Troca a carteira inteira de uma vez (tudo ou nada). */
+    salvarCarteira(negocios, visitas, meta) {
+      return this._tx(['negocios', 'visitas_srv', 'meta'], 'readwrite', (t) => {
+        const n = t.objectStore('negocios'), v = t.objectStore('visitas_srv');
+        n.clear(); v.clear();
+        negocios.forEach((x) => n.put(x));
+        visitas.forEach((x) => v.put(x));
+        t.objectStore('meta').put(meta, 'sync');
+      });
+    },
+    limparCarteira() {
+      return this._tx(['negocios', 'visitas_srv', 'meta', 'entregaveis'], 'readwrite', (t) => {
+        t.objectStore('negocios').clear(); t.objectStore('visitas_srv').clear(); t.objectStore('meta').clear(); t.objectStore('entregaveis').clear();
+      });
+    },
   };
 
-  /* ---------------- utilidades ---------------- */
-
-  function $(id) { return document.getElementById(id); }
-
-  function h(tag, attrs, filhos) {
-    var e = document.createElement(tag);
-    Object.keys(attrs || {}).forEach(function (k) {
-      var v = attrs[k];
-      if (v === null || v === undefined || v === false) return;
-      if (k === 'class') e.className = v;
-      else if (k === 'texto') e.textContent = v;
-      else if (k.slice(0, 2) === 'on') e.addEventListener(k.slice(2), v);
-      else if (k === 'checked' || k === 'disabled' || k === 'selected') e[k] = !!v;
-      else if (k === 'value') e.value = v;
-      else e.setAttribute(k, v === true ? '' : v);
-    });
-    (filhos || []).forEach(function (f) {
-      if (f === null || f === undefined || f === false) return;
-      e.appendChild(typeof f === 'string' ? document.createTextNode(f) : f);
-    });
-    return e;
+  /* ---------- avisos na tela ---------- */
+  let tToast;
+  function toast(msg, tipo) {
+    const t = $('#toast');
+    t.textContent = msg;
+    t.className = 'toast' + (tipo === 'erro' ? ' erro' : '');
+    t.hidden = false;
+    clearTimeout(tToast);
+    tToast = setTimeout(() => { t.hidden = true; }, tipo === 'erro' ? 5500 : 3000);
   }
-  function limpar(el) { while (el.firstChild) el.removeChild(el.firstChild); return el; }
-
-  function lerLS(k) { try { var t = localStorage.getItem(k); return t ? JSON.parse(t) : null; } catch (e) { return null; } }
-  function gravarLS(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
-  function apagarLS(k) { try { localStorage.removeItem(k); } catch (e) { /* sem armazenamento */ } }
-
-  function urlDoApp() { return location.origin + location.pathname; }
-  function nomeDe(v) { return v.cliente || v.fazenda || '(sem identificação)'; }
-
-  /* ---------------- rede ---------------- */
-
-  /** Sempre devolve um objeto { ok, ... }; falha de rede vira { ok:false, erro:'rede' }. */
-  function api(acao, extra, ms) {
-    var corpo = JSON.stringify(Object.assign({ acao: acao, codigo: S.cfg.c, operador: S.cfg.o || '' }, extra || {}));
-    var ctl = typeof AbortController === 'function' ? new AbortController() : null;
-    var t = setTimeout(function () { if (ctl) ctl.abort(); }, ms || 45000);
-    return fetch(S.cfg.u, { method: 'POST', body: corpo, redirect: 'follow', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, signal: ctl ? ctl.signal : undefined })
-      .then(function (r) { return r.text(); })
-      .then(function (txt) {
-        clearTimeout(t);
-        try { var j = JSON.parse(txt); return j && typeof j === 'object' ? j : { ok: false, erro: 'resposta', msg: 'Resposta inesperada do servidor.' }; }
-        catch (e) { return { ok: false, erro: 'resposta', msg: 'O endereço não respondeu como o servidor do CRM. Confira se a implantação está como "Qualquer pessoa" e se o endereço termina em /exec.' }; }
-      })
-      .catch(function (e) { clearTimeout(t); return { ok: false, erro: 'rede', msg: L.msgRede(e) }; });
+  function modal(conteudo) {
+    const m = $('#modal');
+    m.replaceChildren(h('div', { class: 'caixa' }, conteudo));
+    m.hidden = false;
   }
+  const fecharModal = () => { $('#modal').hidden = true; };
 
-  /* ---------------- camadas (folhas) com o botão Voltar do celular ---------------- */
-
-  var pilha = [];
-
-  function abrirCamada(conteudo, opts) {
-    opts = opts || {};
-    var fundo = h('div', { class: 'camada', role: 'dialog', 'aria-modal': 'true', style: opts.alta ? 'z-index:50' : null }, []);
-    var folha = h('div', { class: 'folha' + (opts.cheia ? ' cheia' : '') }, [conteudo]);
-    fundo.appendChild(folha);
-    fundo.addEventListener('click', function (ev) { if (ev.target === fundo && !opts.fixa) fecharTopo(); });
-    // "substitui": troca a camada de cima por esta sem mexer no histórico (evita um back() atrasado fechar a nova camada)
-    var trocou = false;
-    if (opts.substitui && pilha.length) { removerTopo(); trocou = true; }
-    document.body.appendChild(fundo);
-    var c = { fundo: fundo, folha: folha, aoFechar: opts.aoFechar || null };
-    pilha.push(c);
-    try { history[trocou ? 'replaceState' : 'pushState']({ adm: pilha.length }, ''); } catch (e) { /* sem histórico */ }
-    return c;
+  /* ---------- GPS (melhor leitura em até 25 s) e coordenada digitada ---------- */
+  function pararGPS() {
+    if (S.gps.watchId !== null) { try { navigator.geolocation.clearWatch(S.gps.watchId); } catch (e) { /* */ } S.gps.watchId = null; }
+    clearTimeout(S.gps.timer);
   }
-  function removerTopo() {
-    var c = pilha.pop();
+  function finalizarGPS() {
+    pararGPS();
+    S.gps.status = S.gps.best ? (S.gps.best.acc <= 50 ? 'ok' : 'fraco') : 'sem_sinal';
+    renderGps();
+  }
+  const formDoDraft = () => L.formDaEtapa(S.draft.destino);
+  const precisaGps = () => !!(S.draft && S.draft.negocioSel && formDoDraft().gps && S.draft.presenca !== 'distancia');
+  function iniciarGPS() {
+    pararGPS();
+    if (!precisaGps()) return; // etapas sem local, ou visita à distância: não marca ponto
+    if (!('geolocation' in navigator)) { S.gps.status = 'indisponivel'; renderGps(); return; }
+    S.gps.status = 'buscando';
+    S.gps.best = null;
+    renderGps();
+    S.gps.watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        const c = pos.coords;
+        if (!S.gps.best || c.accuracy < S.gps.best.acc) S.gps.best = { lat: c.latitude, lng: c.longitude, acc: c.accuracy, ts: pos.timestamp || Date.now() };
+        if (c.accuracy <= 15) finalizarGPS(); else renderGps();
+      },
+      (err) => {
+        if (err.code === 1) { pararGPS(); S.gps.status = 'negado'; renderGps(); }
+        else finalizarGPS();
+      },
+      { enableHighAccuracy: true, timeout: 30000, maximumAge: 0 }
+    );
+    S.gps.timer = setTimeout(finalizarGPS, 25000);
+  }
+  const coordManual = () => L.parseCoord(S.draft.coordManual);
+  function renderGps() {
+    const c = $('#gps-corpo');
     if (!c) return;
-    if (c.fundo.parentNode) c.fundo.parentNode.removeChild(c.fundo);
-    if (c.aoFechar) c.aoFechar();
-  }
-  /** Fecha a camada de cima (como o botão Voltar) e volta uma entrada do histórico. */
-  function fecharTopo() {
-    if (!pilha.length) return;
-    removerTopo();
-    try { history.back(); } catch (e) { /* sem histórico */ }
-  }
-  /** O botão Voltar do celular leva o histórico ao nível guardado no estado; as camadas acima dele fecham. */
-  window.addEventListener('popstate', function () {
-    var alvo = history.state && history.state.adm ? history.state.adm : 0;
-    while (pilha.length > alvo) removerTopo();
-  });
-  document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape' && pilha.length) fecharTopo(); });
-
-  function confirmar(titulo, texto, rotuloOk, perigo) {
-    return new Promise(function (resolve) {
-      var feito = false;
-      function fim(v) { if (feito) return; feito = true; resolve(v); }
-      var corpo = h('div', { class: 'folha-corpo' }, [
-        h('div', { class: 'bloco' }, [h('h3', { texto: titulo }), h('p', { texto: texto, style: 'margin:4px 0 0;color:var(--txt);font-size:1rem' })]),
-        h('div', { class: 'linha-botoes', style: 'margin-top:0' }, [
-          h('button', { type: 'button', class: 'b-sec', texto: 'Cancelar', onclick: function () { fecharTopo(); } }),
-          h('button', { type: 'button', class: perigo ? 'b-perigo' : 'b-pri', texto: rotuloOk, onclick: function () { fim(true); fecharTopo(); } }),
-        ]),
-      ]);
-      abrirCamada(corpo, { alta: true, aoFechar: function () { fim(false); } });
-    });
-  }
-
-  /* ---------------- avisos na tela ---------------- */
-
-  var timerToast = null;
-  function toast(texto, erro, acao) {
-    var el = $('toast');
-    limpar(el);
-    el.className = 'toast' + (erro ? ' erro' : '');
-    el.appendChild(h('span', { texto: texto }));
-    if (acao) el.appendChild(h('button', { type: 'button', texto: acao.rotulo, onclick: function () { el.hidden = true; acao.fn(); } }));
-    el.hidden = false;
-    el.onclick = function (ev) { if (ev.target === el || ev.target.tagName === 'SPAN') el.hidden = true; };
-    clearTimeout(timerToast);
-    timerToast = setTimeout(function () { el.hidden = true; }, acao ? 9000 : 5000);
-  }
-
-  function faixa(texto, erro) {
-    var f = $('faixa-estado');
-    if (!texto) { f.hidden = true; return; }
-    f.textContent = texto;
-    f.className = 'faixa' + (erro ? ' erro' : '');
-    f.hidden = false;
-  }
-
-  function atualizarMarcadores() {
-    var n = L.contarStatus(S.visitas).Pendente;
-    document.title = (n ? '(' + n + ') ' : '') + tituloApp();
-    $('n-visitas').textContent = n ? String(n) : '';
-    try { if (n && navigator.setAppBadge) navigator.setAppBadge(n); else if (navigator.clearAppBadge) navigator.clearAppBadge(); } catch (e) { /* sem selo */ }
-  }
-
-  function tituloApp() { return S.perfil ? 'CRM · ' + (L.PERFIS[S.perfil] || S.perfil) : 'CRM Irrigação'; }
-
-  /* ---------------- configuração ---------------- */
-
-  /** 'config' | 'feed' (= a aba atual) | 'visitas' | 'negocios' | 'bi' */
-  function mostrarTela(qual) {
-    var conf = qual === 'config';
-    if (qual === 'feed') qual = S.aba; else if (!conf) S.aba = qual;
-    $('tela-config').hidden = !conf;
-    $('tela-feed').hidden = conf || qual !== 'visitas';
-    $('tela-negocios').hidden = conf || qual !== 'negocios';
-    $('tela-bi').hidden = conf || qual !== 'bi';
-    $('abas').hidden = conf;
-    $('barra-lote').hidden = conf || qual !== 'visitas' || !Object.keys(S.sel).length;
-    $('barra-neg').hidden = conf || qual !== 'negocios' || !Object.keys(S.selNeg).length;
-    $('btn-atualizar').hidden = conf || qual === 'bi';
-    $('btn-menu').hidden = conf;
-    $('btn-lancar').hidden = conf;
-    Array.prototype.forEach.call($('abas').querySelectorAll('button[data-aba]'), function (b) { b.setAttribute('aria-pressed', b.getAttribute('data-aba') === S.aba ? 'true' : 'false'); });
-    $('titulo-app').textContent = tituloApp();
-  }
-
-  function mostrarConfig(msg, podeVoltar) {
-    var el = limpar($('tela-config'));
-    var inU = h('input', { type: 'url', id: 'cfg-u', placeholder: 'https://script.google.com/macros/s/…/exec', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', value: S.cfg ? S.cfg.u : '' });
-    var inC = h('input', { type: 'password', id: 'cfg-c', autocomplete: 'current-password', autocapitalize: 'characters', spellcheck: 'false', placeholder: 'Código de acesso', value: '' });
-    var inO = h('input', { type: 'text', id: 'cfg-o', placeholder: 'Ex.: Maria', maxlength: '40', autocomplete: 'name', value: S.cfg ? S.cfg.o || '' : '' });
-    var inB = h('input', { type: 'url', id: 'cfg-b', placeholder: 'https://script.google.com/macros/s/…/exec?…', autocomplete: 'off', value: S.cfg ? S.cfg.b || '' : '' });
-    var erro = h('div', { class: 'erro-form', id: 'cfg-erro', hidden: !msg, texto: msg || '' });
-    var salvar = h('button', { type: 'button', class: 'b-pri', id: 'cfg-salvar', texto: 'Salvar e entrar' });
-    salvar.addEventListener('click', function () {
-      var u = L.urlServidorValida(inU.value), c = L.codigoNormal(inC.value || (S.cfg ? S.cfg.c : '')), b = inB.value.trim(), o = L.nomeOperador(inO.value);
-      var falha = null;
-      if (!u) falha = 'O endereço do servidor deve começar com https://script.google.com/macros/s/ e terminar em /exec.';
-      else if (!/^[A-Z0-9]{6,32}$/.test(c)) falha = 'Digite o código de acesso (letras e números).';
-      else if (!o) falha = 'Informe o seu nome (de 2 a 40 letras): ele aparece no registro de tudo o que você altera.';
-      else falha = L.erroEnderecos(u, b) || null;
-      if (falha) { erro.textContent = falha; erro.hidden = false; return; }
-      salvar.disabled = true; salvar.textContent = 'Conferindo…';
-      var anterior = S.cfg;
-      S.cfg = { u: u, c: c, b: b, o: o };
-      api('feed', { app_url: urlDoApp() }).then(function (r) {
-        salvar.disabled = false; salvar.textContent = 'Salvar e entrar';
-        var v = L.verificarServidor(r);
-        if (!v.ok) { S.cfg = anterior; erro.textContent = v.msg; erro.hidden = false; return; }
-        gravarLS(CH_CFG, S.cfg);
-        erro.hidden = true;
-        S.aba = 'visitas';
-        aplicarDados(r, false);
-        mostrarTela('feed');
-        toast('Conectado como ' + (r.perfil_rotulo || 'usuário') + '.');
-      });
-    });
-    el.appendChild(h('h2', { texto: 'Conectar ao CRM' }));
-    el.appendChild(h('p', { texto: 'Este app serve ao administrador e ao auxiliar (escritório): o código de acesso define o perfil. Informe o endereço do servidor (implantação do Apps Script do administrador) e o seu código. Ficam salvos só neste aparelho.' }));
-    el.appendChild(erro);
-    el.appendChild(h('label', { class: 'campo' }, ['Endereço do servidor (termina em /exec)', inU]));
-    el.appendChild(h('label', { class: 'campo' }, ['Código de acesso', S.cfg ? h('span', { class: 'dica', texto: ' (deixe em branco para manter o atual)' }) : null, inC]));
-    el.appendChild(h('label', { class: 'campo' }, ['Seu nome ', h('span', { class: 'dica', texto: '(aparece no registro das alterações)' }), inO]));
-    el.appendChild(h('label', { class: 'campo' }, ['Endereço do BI ', h('span', { class: 'dica', texto: '(opcional — se o administrador já o gravou no servidor, deixe em branco)' }), inB]));
-    var botoes = [salvar];
-    if (podeVoltar) botoes.unshift(h('button', { type: 'button', class: 'b-sec', texto: 'Voltar', onclick: function () { mostrarTela('feed'); } }));
-    el.appendChild(h('div', { class: 'linha-botoes' }, botoes));
-    if (podeVoltar && S.cfg) {
-      el.appendChild(h('div', { class: 'linha-botoes' }, [
-        h('button', { type: 'button', class: 'b-sec', texto: 'Copiar link para outro aparelho', onclick: copiarLinkCfg }),
-        h('button', { type: 'button', class: 'b-no', texto: 'Sair deste aparelho', onclick: sairDoAparelho }),
-      ]));
-      el.appendChild(h('p', { class: 'nota', texto: 'Versão do app ' + VERSAO_APP + (S.dados && S.dados.admin ? ' · servidor ' + S.dados.admin : '') + (S.perfil ? ' · perfil ' + (L.PERFIS[S.perfil] || S.perfil) : '') + '.' }));
+    const g = S.gps, b = g.best, man = coordManual();
+    const rot = { idle: ['', ''], buscando: ['atencao', 'Buscando satélites…'], ok: ['ok', 'Ponto marcado'], fraco: ['atencao', 'Precisão baixa'],
+      negado: ['erro', 'Localização bloqueada'], sem_sinal: ['erro', 'Sem sinal de GPS'], indisponivel: ['erro', 'GPS indisponível'] }[g.status] || ['', ''];
+    const detalhe = b
+      ? 'Precisão ±' + Math.round(b.acc) + ' m · ' + new Date(b.ts).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' })
+      : g.status === 'negado' ? 'Libere a localização nas permissões do navegador, ou digite a coordenada abaixo.' : 'Vá para céu aberto e aguarde alguns segundos, ou digite a coordenada abaixo.';
+    // o cartão é montado uma vez; as leituras de GPS só atualizam o estado (refazer o campo derrubaria o teclado de quem digita a coordenada)
+    if (!c.querySelector('#in-coord')) {
+      const entrada = h('input', { type: 'text', id: 'in-coord', value: S.draft.coordManual || '', placeholder: 'Ex.: -21.512345, -52.345678', autocomplete: 'off', inputmode: 'text', 'aria-label': 'Coordenada manual (latitude, longitude)',
+        oninput: (e) => { S.draft.coordManual = e.target.value; agendarRascunho(); atualizarAvisoCoord(); renderGpsEstado(); } });
+      c.replaceChildren(
+        h('div', { class: 'gps-linha', id: 'gps-estado' }),
+        h('div', { class: 'ajuda', id: 'gps-detalhe' }),
+        h('div', { class: 'linha-limpar' }, h('button', { class: 'btn pequeno', type: 'button', id: 'btn-gps-atualizar', onclick: iniciarGPS, text: 'Atualizar GPS' })),
+        h('div', { class: 'campo coord' }, h('div', { class: 'rotulo' }, h('span', null, 'Ou digite a coordenada')),
+          entrada, h('div', { class: 'ajuda', id: 'coord-aviso' }), h('div', { class: 'ajuda' }, 'Se digitar, vale a coordenada digitada (copie do Google Maps ou do Earth: latitude, longitude).')));
     }
-    mostrarTela('config');
+    const det = $('#gps-detalhe');
+    if (det) det.textContent = detalhe;
+    renderGpsEstado(rot, b, man);
+    atualizarAvisoCoord();
+  }
+  function renderGpsEstado(rot, b, man) {
+    const el = $('#gps-estado');
+    if (!el) return;
+    man = man === undefined ? coordManual() : man;
+    b = b === undefined ? S.gps.best : b;
+    if (man) { el.replaceChildren(h('span', { class: 'gps-coord', text: man.lat.toFixed(6) + ', ' + man.lng.toFixed(6) }), h('span', { class: 'estado ok', text: 'Ponto digitado' })); return; }
+    const r = rot || ({ idle: ['', ''], buscando: ['atencao', 'Buscando satélites…'], ok: ['ok', 'Ponto marcado'], fraco: ['atencao', 'Precisão baixa'],
+      negado: ['erro', 'Localização bloqueada'], sem_sinal: ['erro', 'Sem sinal de GPS'], indisponivel: ['erro', 'GPS indisponível'] }[S.gps.status] || ['', '']);
+    el.replaceChildren(h('span', { class: 'gps-coord', text: b ? b.lat.toFixed(6) + ', ' + b.lng.toFixed(6) : '—' }), h('span', { class: 'estado ' + r[0], text: r[1] }));
+  }
+  function atualizarAvisoCoord() {
+    const el = $('#coord-aviso');
+    if (!el) return;
+    const t = (S.draft.coordManual || '').trim();
+    const c = L.parseCoord(t);
+    el.className = 'ajuda' + (t && !c ? ' msg-erro' : '');
+    el.textContent = !t ? '' : !c ? 'Não entendi. Use: latitude, longitude (ex.: -21.512345, -52.345678).' : !L.coordNoBrasil(c) ? 'Atenção: essa coordenada fica fora do Brasil. Confira os sinais e a ordem (latitude primeiro).' : '✓ Coordenada válida.';
+  }
+  /** Ponto que vai no registro: digitado (vale sempre) ou o melhor do GPS; sem ponto em visita à distância e em etapas sem local. */
+  function gpsDoRegistro() {
+    if (!formDoDraft().gps || S.draft.presenca === 'distancia') return null;
+    const man = coordManual();
+    if (man) return { lat: man.lat, lng: man.lng, acuraciaM: null, capturadoEm: new Date().toISOString(), manual: true };
+    const b = S.gps.best;
+    return b ? { lat: b.lat, lng: b.lng, acuraciaM: Math.round(b.acc), capturadoEm: new Date(b.ts).toISOString() } : null;
   }
 
-  function copiarLinkCfg() {
-    confirmar('Copiar link de configuração', 'O link contém o código de acesso. Cole-o só numa conversa com você mesmo ou direto no outro aparelho.', 'Copiar').then(function (ok) {
-      if (!ok) return;
-      var link = urlDoApp() + '#cfg=' + L.codificarCfg(S.cfg);
-      var fim = function () { toast('Link copiado.'); };
-      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(link).then(fim, function () { toast('Não consegui copiar.', true); });
-      else toast('Seu navegador não permite copiar daqui.', true);
+  /* ---------- áudio ---------- */
+  const urlCache = new WeakMap();
+  function urlDe(blob) {
+    if (!urlCache.has(blob)) urlCache.set(blob, URL.createObjectURL(blob));
+    return urlCache.get(blob);
+  }
+  function liberarUrls() {
+    const d = S.draft;
+    if (!d) return;
+    Object.keys(d.audios).forEach((k) => { const b = d.audios[k].blob; if (urlCache.has(b)) { URL.revokeObjectURL(urlCache.get(b)); urlCache.delete(b); } });
+    d.anexos.forEach((a) => { if (urlCache.has(a.blob)) { URL.revokeObjectURL(urlCache.get(a.blob)); urlCache.delete(a.blob); } });
+  }
+
+  async function alternarGravacao(def) {
+    if (S.rec && S.rec.key === def.key) { await pararGravacao(); return; }
+    if (S.rec) await pararGravacao();
+    await iniciarGravacao(def);
+  }
+  async function iniciarGravacao(def) {
+    if (!navigator.mediaDevices || !window.MediaRecorder) { toast('Este navegador não grava áudio. Digite o texto.', 'erro'); return; }
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
+    } catch (e) {
+      toast(e && e.name === 'NotAllowedError' ? 'Microfone bloqueado. Libere nas permissões do navegador ou digite o texto.' : 'Não consegui abrir o microfone.', 'erro');
+      return;
+    }
+    const mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'].find((m) => MediaRecorder.isTypeSupported(m));
+    const mr = new MediaRecorder(stream, mime ? { mimeType: mime, audioBitsPerSecond: 32000 } : { audioBitsPerSecond: 32000 });
+    const partes = [];
+    mr.ondataavailable = (e) => { if (e.data && e.data.size) partes.push(e.data); };
+    const rec = { key: def.key, def, mr, stream, partes, t0: Date.now(), mime: mr.mimeType || mime || 'audio/webm', timer: null, wake: null };
+    rec.parado = new Promise((res) => { mr.onstop = () => res(); });
+    S.rec = rec;
+    mr.start(1000);
+    try { if (navigator.wakeLock) rec.wake = await navigator.wakeLock.request('screen'); } catch (e) { /* opcional */ }
+    if (navigator.vibrate) navigator.vibrate(40);
+    rec.timer = setInterval(() => {
+      const s = (Date.now() - rec.t0) / 1000;
+      const el = document.getElementById('info-' + def.key);
+      if (el) el.textContent = '● gravando ' + L.fmtDur(s);
+      if (s >= def.max) pararGravacao();
+    }, 250);
+    renderVisita();
+  }
+  async function pararGravacao() {
+    const rec = S.rec;
+    if (!rec) return;
+    S.rec = null;
+    clearInterval(rec.timer);
+    const dur = (Date.now() - rec.t0) / 1000;
+    if (rec.mr.state !== 'inactive') { try { rec.mr.stop(); } catch (e) { /* */ } await rec.parado; }
+    rec.stream.getTracks().forEach((t) => t.stop());
+    try { if (rec.wake) rec.wake.release(); } catch (e) { /* */ }
+    if (navigator.vibrate) navigator.vibrate(20);
+    const blob = new Blob(rec.partes, { type: rec.mime });
+    if (blob.size < 300 || dur < 0.6) { toast('Gravação muito curta. Tente de novo.', 'erro'); renderVisita(); return; }
+    S.draft.audios[rec.key] = { blob, mime: rec.mime, dur };
+    agendarRascunho();
+    renderVisita();
+  }
+  function apagarAudio(key) {
+    const a = S.draft.audios[key];
+    if (a && urlCache.has(a.blob)) { URL.revokeObjectURL(urlCache.get(a.blob)); urlCache.delete(a.blob); }
+    delete S.draft.audios[key];
+    agendarRascunho();
+    renderVisita();
+  }
+
+  /* ---------- rascunho (não perde nada se o app fechar) ---------- */
+  let tRasc;
+  function agendarRascunho() {
+    clearTimeout(tRasc);
+    tRasc = setTimeout(() => { DB.put('rascunho', S.draft, 'atual').catch(() => {}); }, 350);
+  }
+  const draftTemConteudo = () => {
+    const d = S.draft;
+    return !!(Object.keys(d.valores).length || Object.keys(d.audios).length || d.pdf || d.anexos.length || d.coordManual || d.texto.cliente || d.texto.fazenda || d.texto.municipio || (d.texto.telefone || '') !== (d.telefoneInicial || ''));
+  };
+
+  /* ---------- fotos e arquivos de campo (sem vídeo) ---------- */
+  /** Foto → JPEG com o lado maior de até 1600 px e qualidade 80%, antes de gravar no aparelho. */
+  async function comprimirFoto(file) {
+    let fonte = null, w = 0, hh = 0, url = '';
+    try { fonte = await createImageBitmap(file, { imageOrientation: 'from-image' }); w = fonte.width; hh = fonte.height; } catch (e) { fonte = null; }
+    if (!fonte) {
+      url = URL.createObjectURL(file);
+      fonte = await new Promise((res, rej) => { const img = new Image(); img.onload = () => res(img); img.onerror = () => rej(new Error('Não consegui abrir a foto ' + file.name + '.')); img.src = url; });
+      w = fonte.naturalWidth; hh = fonte.naturalHeight;
+    }
+    try {
+      const d = L.dimensoesFoto(w, hh);
+      const cv = document.createElement('canvas');
+      cv.width = d.w; cv.height = d.h;
+      cv.getContext('2d').drawImage(fonte, 0, 0, d.w, d.h);
+      const blob = await new Promise((res) => cv.toBlob(res, 'image/jpeg', L.FOTO_QUALIDADE));
+      if (!blob) throw new Error('Não consegui comprimir a foto ' + file.name + '.');
+      return blob;
+    } finally { if (fonte && fonte.close) fonte.close(); if (url) URL.revokeObjectURL(url); }
+  }
+  /** Acrescenta arquivos escolhidos ao rascunho. aceitos: tipos permitidos neste bloco ('kml', 'foto', 'proposta'). */
+  async function adicionarAnexos(files, aceitos) {
+    let n = 0;
+    for (const f of Array.prototype.slice.call(files || [])) {
+      const tipo = L.tipoAnexo(f.name, f.type);
+      if (!tipo || tipo === 'video' || aceitos.indexOf(tipo) < 0) { toast(f.name + ': ' + (tipo === 'video' ? L.erroAnexo('video') : 'este tipo de arquivo não vale aqui.'), 'erro'); continue; }
+      try {
+        let blob = f;
+        if (tipo === 'foto') blob = await comprimirFoto(f);
+        const erro = L.erroAnexo(tipo, f.name, blob.size);
+        if (erro) { toast(f.name + ': ' + erro, 'erro'); continue; }
+        S.draft.anexos.push({ id: L.gerarId(), tipo, nomeOriginal: f.name, mime: tipo === 'foto' ? 'image/jpeg' : (f.type || 'application/octet-stream'), blob, bytes: blob.size });
+        n++;
+      } catch (e) { toast(String((e && e.message) || e), 'erro'); }
+    }
+    if (n) { agendarRascunho(); renderVisita(); }
+  }
+  function removerAnexo(id) {
+    const a = S.draft.anexos.find((x) => x.id === id);
+    if (a && urlCache.has(a.blob)) { URL.revokeObjectURL(urlCache.get(a.blob)); urlCache.delete(a.blob); }
+    S.draft.anexos = S.draft.anexos.filter((x) => x.id !== id);
+    agendarRascunho(); renderVisita();
+  }
+
+  /* ---------- valores atuais (último estado conhecido do negócio) e valores efetivos da tela ---------- */
+  const atualDoNegocio = (id) => { const n = negocioPorId(id); return n ? n.campos : {}; };
+  const negocioAtualMapa = () => (S.draft.negocioSel && S.draft.negocioSel !== 'NOVO' ? atualDoNegocio(S.draft.negocioSel) : {});
+  /** O que o negócio já tem, pronto para a tela: o motivo guardado só vale se combina com a etapa de destino (ganho × perda). */
+  function atualParaTela() {
+    const a = Object.assign({}, negocioAtualMapa());
+    const m = L.motivosDaEtapa(S.draft.destino);
+    if (a.motivo !== undefined && !(m && m.indexOf(a.motivo) >= 0)) delete a.motivo;
+    return a;
+  }
+  function valoresEfetivos() {
+    const ef = atualParaTela();
+    Object.keys(S.draft.valores).forEach((k) => { const v = S.draft.valores[k]; if (v === null) delete ef[k]; else ef[k] = v; });
+    return ef;
+  }
+  const areaDoDraft = () => L.areaDoNegocio(S.draft.negocioSel && S.draft.negocioSel !== 'NOVO' ? negocioPorId(S.draft.negocioSel) : null);
+
+  function alternarValor(key, v) {
+    if (S.draft.valores[key] === v) delete S.draft.valores[key];
+    else S.draft.valores[key] = v;
+    agendarRascunho();
+    renderVisita();
+  }
+  function definirValor(key, v) { S.draft.valores[key] = v; delete S.draft.digitado[key]; agendarRascunho(); renderVisita(); }
+  function desfazerValor(key) { delete S.draft.valores[key]; delete S.draft.digitado[key]; agendarRascunho(); renderVisita(); }
+
+  /* ---------- componentes de campo ---------- */
+  function envolver(def, filhos) {
+    return h('div', { class: 'campo', 'data-campo': def.key },
+      h('div', { class: 'rotulo' }, h('span', null, def.rotulo), def.obrigatorio ? h('span', { class: 'obrig' }, 'obrigatório') : null),
+      def.tipo === 'voz' && def.exemplo ? h('p', { class: 'exemplo' }, def.exemplo) : null,
+      def.dica ? h('p', { class: 'exemplo' }, def.dica) : null,
+      filhos);
+  }
+
+  function textoAtual(def, v) {
+    if (v === undefined || v === null) return '';
+    return L.textoCampo(def, v, areaDoDraft());
+  }
+
+  function notaAtual(def, atualV) {
+    const tocado = temOwn(S.draft.valores, def.key);
+    const sel = tocado ? S.draft.valores[def.key] : undefined;
+    const linhas = [];
+    if (!tocado && atualV !== undefined) linhas.push(h('div', { class: 'atual' }, 'Atual: ' + textoAtual(def, atualV) + ' (mantido se você não tocar)'));
+    if (tocado && sel === null) linhas.push(h('div', { class: 'atual' }, 'O valor será apagado.'));
+    const acoes = [];
+    if (tocado) acoes.push(h('button', { class: 'link', type: 'button', onclick: () => desfazerValor(def.key) }, 'Desfazer alteração'));
+    if (atualV !== undefined && sel !== null) acoes.push(h('button', { class: 'link', type: 'button', onclick: () => definirValor(def.key, null) }, 'Apagar valor'));
+    return h('div', { class: 'linha-limpar' }, linhas, acoes.map((a, i) => (i ? [' · ', a] : a)));
+  }
+
+  function campoOpcoes(def, atual) {
+    const tocado = temOwn(S.draft.valores, def.key);
+    const sel = tocado ? S.draft.valores[def.key] : undefined;
+    const atualV = atual[def.key];
+    const opcoes = L.opcoesDoCampo(def, S.draft.destino).slice();
+    // valor vindo do CRM antigo que não está na lista do app: aparece como chip extra para poder ser mantido
+    if (def.key !== 'motivo' && atualV !== undefined && atualV !== null && atualV !== '' && !opcoes.some((o) => o.v === atualV)) opcoes.push({ v: atualV, t: String(atualV) + ' (atual)' });
+    const chips = opcoes.map((o) =>
+      h('button', { type: 'button', 'data-v': o.v, class: 'chip' + (sel === o.v ? ' sel' : '') + (!tocado && atualV === o.v ? ' atualmarca' : ''), onclick: () => alternarValor(def.key, o.v) }, o.t));
+    return envolver(def, [h('div', { class: 'chips' }, chips), notaAtual(def, atualV)]);
+  }
+  function campoSimNao(def, atual) {
+    const tocado = temOwn(S.draft.valores, def.key);
+    const sel = tocado ? S.draft.valores[def.key] : undefined;
+    const atualV = atual[def.key];
+    const chips = [['sim', 'Sim'], ['nao', 'Não']].map(([v, t]) =>
+      h('button', { type: 'button', 'data-v': v, class: 'chip' + (sel === v ? ' sel' : '') + (!tocado && atualV === v ? ' atualmarca' : ''), onclick: () => alternarValor(def.key, v) }, t));
+    return envolver(def, [h('div', { class: 'chips' }, chips), notaAtual(def, atualV)]);
+  }
+  function campoMulti(def, atual) {
+    const tocado = temOwn(S.draft.valores, def.key);
+    const sel = tocado && Array.isArray(S.draft.valores[def.key]) ? S.draft.valores[def.key] : [];
+    const atualV = atual[def.key];
+    const chips = def.opcoes.map((o) =>
+      h('button', {
+        type: 'button', 'data-v': o.v, class: 'chip' + (sel.indexOf(o.v) >= 0 ? ' sel' : '') + (!tocado && Array.isArray(atualV) && atualV.indexOf(o.v) >= 0 ? ' atualmarca' : ''),
+        onclick: () => {
+          const base = tocado && Array.isArray(S.draft.valores[def.key]) ? S.draft.valores[def.key].slice() : (Array.isArray(atualV) ? atualV.slice() : []);
+          const i = base.indexOf(o.v);
+          if (i >= 0) base.splice(i, 1); else base.push(o.v);
+          if (base.length) S.draft.valores[def.key] = base; else delete S.draft.valores[def.key];
+          agendarRascunho(); renderVisita();
+        },
+      }, o.t));
+    return envolver(def, [h('div', { class: 'chips' }, chips), notaAtual(def, atualV)]);
+  }
+  function campoEstrelas(def, atual) {
+    const tocado = temOwn(S.draft.valores, def.key);
+    const sel = tocado ? S.draft.valores[def.key] : undefined;
+    const atualV = atual[def.key];
+    const estrelas = [1, 2, 3, 4, 5].map((n) =>
+      h('button', { type: 'button', 'aria-label': n + ' de 5', 'data-v': n, class: 'estrela' + (sel >= n ? ' on' : '') + (!tocado && atualV >= n ? ' atualmarca' : ''), onclick: () => alternarValor(def.key, n) }, '★'));
+    return envolver(def, [h('div', { class: 'estrelas' }, estrelas), notaAtual(def, atualV)]);
+  }
+  function campoDataMes(def, atual) {
+    const tocado = temOwn(S.draft.valores, def.key);
+    const sel = tocado ? S.draft.valores[def.key] : '';
+    const entrada = h('input', {
+      type: def.tipo === 'mes' ? 'month' : 'date', id: 'in-' + def.key, value: sel || '', 'aria-label': def.rotulo,
+      onchange: (e) => { if (e.target.value) definirValor(def.key, e.target.value); else desfazerValor(def.key); },
     });
+    return envolver(def, [entrada, notaAtual(def, atual[def.key])]);
   }
 
-  function sairDoAparelho() {
-    confirmar('Sair deste aparelho', 'O endereço, o código e os dados guardados neste aparelho serão apagados. Nada muda na planilha.', 'Sair', true).then(function (ok) {
-      if (!ok) return;
-      apagarLS(CH_CFG); apagarLS(CH_FEED);
-      S.cfg = null; S.dados = null; S.visitas = []; S.sel = {}; S.idsVistos = null; S.perfil = ''; S.extras = {}; S.negocios = []; S.selNeg = {}; S.ajustesEnviados = {}; S.aba = 'visitas';
-      try { if (navigator.clearAppBadge) navigator.clearAppBadge(); } catch (e) { /* sem selo */ }
-      document.title = 'CRM Irrigação';
-      faixa('');
-      mostrarConfig('');
+  /** Valor em reais digitado; o R$/ha aparece ao lado enquanto digita (área do projeto do negócio). */
+  function campoValor(def, atual) {
+    const key = def.key, area = areaDoDraft();
+    const tocado = temOwn(S.draft.valores, key);
+    const atualV = atual[key];
+    const txt = temOwn(S.draft.digitado, key) ? S.draft.digitado[key] : (tocado && typeof S.draft.valores[key] === 'number' ? L.fmtNum(S.draft.valores[key], 2) : '');
+    const dicaArea = area ? 'Área do projeto: ' + L.fmtNum(area, 2) + ' ha' : 'Este negócio ainda não tem a área do projeto: o R$/ha só pode ser calculado depois.';
+    const info = h('div', { class: 'ha-linha', id: 'ha-' + key });
+    const mostrar = (t, v) => {
+      if (!t.trim()) { info.className = 'ha-linha'; info.textContent = dicaArea; }
+      else if (v === null) { info.className = 'ha-linha msg-erro'; info.textContent = 'Valor inválido. Digite só números (ex.: 6.162.000,00).'; }
+      else { info.className = 'ha-linha ok'; info.textContent = v > 0 ? L.valorComHa(v, area) : 'R$ 0,00'; }
+    };
+    const entrada = h('input', { type: 'text', inputmode: 'decimal', id: 'in-' + key, value: txt, placeholder: 'Ex.: 6.162.000,00', autocomplete: 'off', 'aria-label': def.rotulo,
+      oninput: (e) => {
+        const t = e.target.value, v = L.parseValor(t);
+        if (!t.trim()) { delete S.draft.valores[key]; delete S.draft.digitado[key]; }
+        else { S.draft.digitado[key] = t; if (v === null) delete S.draft.valores[key]; else S.draft.valores[key] = v; }
+        mostrar(t, v); agendarRascunho();
+      } });
+    mostrar(txt, L.parseValor(txt));
+    const atualTxt = !tocado && typeof atualV === 'number' ? h('div', { class: 'atual' }, 'Atual: ' + L.valorComHa(atualV, area) + ' (mantido se você não digitar)') : null;
+    return envolver(def, [h('div', { class: 'prefixo' }, h('span', null, 'R$'), entrada), info, atualTxt]);
+  }
+
+  /** Voz OU digitação: caixa de texto + microfone. O áudio é transcrito no escritório; se houver os dois, vale o transcrito (o digitado cobre uma falha). */
+  function widgetVoz(def) {
+    const a = S.draft.audios[def.key];
+    const gravando = S.rec && S.rec.key === def.key;
+    const caixa = h('div', { class: 'voz' });
+    caixa.append(h('button', {
+      id: 'mic-' + def.key, type: 'button', 'aria-label': def.rotulo + ': gravar',
+      class: 'mic' + (gravando ? ' gravando' : a ? ' feito' : ''), onclick: () => alternarGravacao(def),
+    }, gravando ? '⏹ Parar' : a ? '🎤 Regravar' : '🎤 Gravar'));
+    if (gravando) caixa.append(h('span', { class: 'voz-info', id: 'info-' + def.key }, '● gravando 0:00'));
+    else if (a) {
+      caixa.append(h('audio', { controls: true, src: urlDe(a.blob), preload: 'metadata' }),
+        h('span', { class: 'voz-info' }, L.fmtDur(a.dur)),
+        h('button', { class: 'btn pequeno perigo', type: 'button', onclick: () => apagarAudio(def.key) }, 'Apagar'));
+    } else caixa.append(h('span', { class: 'voz-info', id: 'info-' + def.key }, 'até ' + L.fmtDur(def.max)));
+    return caixa;
+  }
+  function campoVoz(def, atual) {
+    const key = def.key;
+    const a = S.draft.audios[key];
+    const tocado = temOwn(S.draft.valores, key);
+    const digitado = tocado && typeof S.draft.valores[key] === 'string' ? S.draft.valores[key] : '';
+    const av = atual ? atual[key] : undefined;
+    const area = h('textarea', { id: 'in-' + key, rows: 2, value: digitado, placeholder: 'Digite aqui ou grave com o microfone', 'aria-label': def.rotulo,
+      oninput: (e) => { const v = e.target.value; if (v.trim()) S.draft.valores[key] = v; else delete S.draft.valores[key]; agendarRascunho(); } });
+    const notas = [];
+    if (!tocado && av !== undefined && av !== null && av !== '' && !a) notas.push(h('div', { class: 'atual', 'data-atual': key }, 'Atual: ' + L.textoCampo(def, av) + ' (mantido se você não gravar nem digitar)'));
+    if (a && digitado) notas.push(h('div', { class: 'atual' }, 'O texto do áudio substitui o digitado; se a transcrição falhar, vale o digitado.'));
+    if (tocado && S.draft.valores[key] === null) notas.push(h('div', { class: 'atual' }, 'O valor será apagado.'));
+    const acoes = [];
+    if (tocado && S.draft.valores[key] === null) acoes.push(h('button', { class: 'link', type: 'button', onclick: () => desfazerValor(key) }, 'Desfazer'));
+    else if (av !== undefined && av !== null && av !== '' && !digitado && !a) acoes.push(h('button', { class: 'link', type: 'button', onclick: () => definirValor(key, null) }, 'Apagar valor'));
+    return envolver(def, [area, widgetVoz(def), notas, h('div', { class: 'linha-limpar' }, acoes)]);
+  }
+  /** Município: digitado (com sugestões da região) OU falado (o escritório completa a identificação). */
+  function campoTextoVoz(def) {
+    return envolver(def, h('div', { class: 'texto-voz' },
+      h('input', { type: 'text', id: 'in-' + def.key, list: 'dl-municipios', placeholder: def.exemplo, value: S.draft.texto[def.key], autocomplete: 'off', 'aria-label': def.rotulo,
+        oninput: (e) => { S.draft.texto[def.key] = e.target.value; agendarRascunho(); } }),
+      widgetVoz(def)));
+  }
+  /** Cliente, fazenda: só digitados (identificação do negócio novo). */
+  function campoTextoIdent(def) {
+    return envolver(def, h('input', { type: 'text', id: 'in-' + def.key, placeholder: def.exemplo, value: S.draft.texto[def.key] || '', autocomplete: 'off', autocapitalize: 'words', 'aria-label': def.rotulo,
+      oninput: (e) => { S.draft.texto[def.key] = e.target.value; agendarRascunho(); } }));
+  }
+  /** Texto curto digitado de uma etapa (ex.: nome do responsável). */
+  function campoTextoCampo(def, atual) {
+    const tocado = temOwn(S.draft.valores, def.key);
+    const v = tocado && typeof S.draft.valores[def.key] === 'string' ? S.draft.valores[def.key] : '';
+    const atualV = atual[def.key];
+    return envolver(def, [h('input', { type: 'text', id: 'in-' + def.key, placeholder: def.exemplo, value: v, autocomplete: 'off', autocapitalize: 'words', 'aria-label': def.rotulo,
+      oninput: (e) => { const t = e.target.value; if (t.trim()) S.draft.valores[def.key] = t; else delete S.draft.valores[def.key]; agendarRascunho(); } }),
+      atualV !== undefined && !tocado ? h('div', { class: 'atual' }, 'Atual: ' + atualV + ' (mantido se você não digitar)') : null]);
+  }
+  /** Telefone: só digitado (teclado numérico). */
+  function campoTelefone(def) {
+    return envolver(def, h('input', { type: 'tel', inputmode: 'tel', id: 'in-' + def.key, placeholder: def.exemplo, value: S.draft.texto[def.key] || '', autocomplete: 'off', 'aria-label': def.rotulo,
+      oninput: (e) => { S.draft.texto[def.key] = e.target.value; agendarRascunho(); } }));
+  }
+
+  function renderCampo(def, atual) {
+    switch (def.tipo) {
+      case 'voz': return campoVoz(def, atual);
+      case 'texto_voz': return campoTextoVoz(def);
+      case 'texto': return def.grupo === 'ident' ? campoTextoIdent(def) : campoTextoCampo(def, atual);
+      case 'telefone': return campoTelefone(def);
+      case 'opcoes': return campoOpcoes(def, atual);
+      case 'sim_nao': return campoSimNao(def, atual);
+      case 'multi': return campoMulti(def, atual);
+      case 'estrelas': return campoEstrelas(def, atual);
+      case 'mes': case 'data': return campoDataMes(def, atual);
+      case 'valor': return campoValor(def, atual);
+      default: return null;
+    }
+  }
+
+  /* ---------- blocos de arquivos do formulário ---------- */
+  const linhaArquivo = (a, mini) => h('div', { class: 'anexo', 'data-anexo': a.tipo },
+    mini ? h('img', { class: 'mini', src: urlDe(a.blob), alt: '' }) : h('span', { class: 'mini ico' }, a.tipo === 'kml' ? '🗺' : '📄'),
+    h('div', { class: 'anexo-txt' }, h('div', { class: 'anexo-nome' }, a.nomeOriginal), h('div', { class: 'ajuda' }, L.fmtBytes(a.bytes))),
+    h('button', { class: 'btn pequeno perigo', type: 'button', 'data-acao': 'remover-anexo', onclick: () => removerAnexo(a.id) }, 'Remover'));
+
+  /** KML/KMZ do croqui e fotos da área para a engenharia (sem vídeo). */
+  function blocoAnexos() {
+    const via = (aceitos) => (e) => { adicionarAnexos(e.target.files, aceitos); e.target.value = ''; };
+    const kml = h('input', { type: 'file', id: 'in-kml', accept: '.kml,.kmz,application/vnd.google-earth.kml+xml,application/vnd.google-earth.kmz', multiple: true, onchange: via(['kml']) });
+    const foto = h('input', { type: 'file', id: 'in-foto', accept: 'image/*', multiple: true, onchange: via(['foto']) });
+    const cam = h('input', { type: 'file', id: 'in-camera', accept: 'image/*', capture: 'environment', onchange: via(['foto']) });
+    const itens = S.draft.anexos.filter((a) => a.tipo === 'kml' || a.tipo === 'foto');
+    return h('div', { class: 'card', id: 'bloco-anexos' }, h('h2', null, 'Anexos para a engenharia'),
+      h('p', { class: 'ajuda' }, 'Croqui em KML/KMZ e fotos da área. As fotos são reduzidas aqui mesmo (até 1600 px). Vídeo não é aceito.'),
+      h('div', { class: 'arquivo-linha' },
+        h('button', { class: 'btn', type: 'button', id: 'btn-kml', onclick: () => kml.click() }, '🗺 Anexar KML/KMZ'),
+        h('button', { class: 'btn', type: 'button', id: 'btn-foto', onclick: () => foto.click() }, '🖼 Escolher fotos'),
+        h('button', { class: 'btn', type: 'button', id: 'btn-camera', onclick: () => cam.click() }, '📷 Tirar foto'),
+        kml, foto, cam),
+      itens.length ? h('div', { class: 'anexos' }, itens.map((a) => linhaArquivo(a, a.tipo === 'foto'))) : h('div', { class: 'ajuda', id: 'anexos-vazio' }, 'Nenhum arquivo ainda.'));
+  }
+
+  /** Proposta (PDF → o escritório lê valores e R$/ha; Excel/CSV ficam guardados na pasta do negócio). */
+  function blocoProposta(obrigatoria) {
+    const entrada = h('input', { type: 'file', id: 'in-proposta', accept: '.pdf,.xlsx,.xls,.csv,application/pdf', onchange: onProposta });
+    const p = S.draft.pdf, plan = S.draft.anexos.find((a) => a.tipo === 'proposta');
+    const atual = p ? { nome: p.name, bytes: p.size } : plan ? { nome: plan.nomeOriginal, bytes: plan.bytes } : null;
+    return h('div', { class: 'card', id: 'bloco-proposta' }, h('h2', null, obrigatoria ? 'Proposta final (PDF, Excel ou CSV)' : 'PDF da proposta (opcional)'),
+      h('div', { class: 'arquivo-linha' },
+        h('button', { class: 'btn', type: 'button', id: 'btn-proposta', onclick: () => entrada.click() }, atual ? 'Trocar arquivo' : '📎 Anexar proposta'),
+        entrada,
+        atual ? h('span', { class: 'voz-info' }, atual.nome + ' · ' + L.fmtBytes(atual.bytes)) : null,
+        atual ? h('button', { class: 'btn pequeno perigo', type: 'button', id: 'btn-proposta-remover', onclick: () => { S.draft.pdf = null; S.draft.anexos = S.draft.anexos.filter((a) => a.tipo !== 'proposta'); agendarRascunho(); renderVisita(); } }, 'Remover') : null),
+      h('div', { class: 'ajuda' }, 'Use o nome padrão "Cliente - Fazenda - vNN - data". No PDF, os valores do projeto (pivôs, lances, hectares, R$/ha) são lidos no escritório.'));
+  }
+  async function onProposta(e) {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!f) return;
+    const ehPdf = /\.pdf$/i.test(f.name) || f.type === 'application/pdf';
+    if (ehPdf) {
+      if (f.size > 8 * 1048576) { toast('PDF maior que 8 MB. Reduza o arquivo antes de anexar.', 'erro'); return; }
+      S.draft.anexos = S.draft.anexos.filter((a) => a.tipo !== 'proposta');
+      S.draft.pdf = { blob: f, name: f.name, size: f.size };
+      agendarRascunho(); renderVisita();
+      return;
+    }
+    const tipo = L.tipoAnexo(f.name, f.type);
+    const erro = tipo === 'proposta' ? L.erroAnexo(tipo, f.name, f.size) : 'Use PDF, Excel (.xlsx/.xls) ou CSV.';
+    if (erro) { toast(erro, 'erro'); return; }
+    S.draft.pdf = null;
+    S.draft.anexos = S.draft.anexos.filter((a) => a.tipo !== 'proposta');
+    S.draft.anexos.push({ id: L.gerarId(), tipo: 'proposta', nomeOriginal: f.name, mime: f.type || 'application/octet-stream', blob: f, bytes: f.size });
+    agendarRascunho(); renderVisita();
+  }
+
+  /* ---------- arquivos que a engenharia entregou (Projetos): baixados para o aparelho e abertos sem sinal ---------- */
+  function b64ParaBlob(b64, mime) {
+    const bin = atob(b64);
+    const u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    return new Blob([u8], { type: mime || 'application/octet-stream' });
+  }
+  async function baixarEntrega(n, item) {
+    const j = await postar({ acao: 'entregavel', id: item.id });
+    const blob = b64ParaBlob(j.b64, j.mime || item.mime);
+    const meta = { chave: L.chaveEntrega(n.id, item.slot), negocioId: n.id, slot: item.slot, nome: item.nome || j.nome || item.slot, id: item.id, mime: blob.type, bytes: blob.size, baixadoEm: new Date().toISOString(), blob };
+    await DB.put('entregaveis', meta);
+    S.entregas[meta.chave] = meta;
+  }
+  /** Baixa o que falta. So = negócio (botão da ficha); sem So, baixa dos negócios que o vendedor vai apresentar (automático após cada atualização). */
+  async function baixarPendentes(so, manual) {
+    if (S.baixando) return;
+    if (!navigator.onLine) { if (manual) toast('Sem sinal. Os arquivos baixam quando houver internet.', 'erro'); return; }
+    const alvos = (so ? [so] : S.lista.filter((n) => n.srv && L.baixaAutomatica(n))).map((n) => ({ n, itens: L.entregaPendente(n, S.entregas) })).filter((x) => x.itens.length);
+    if (!alvos.length) { if (manual) toast('Tudo já está no aparelho ✓'); return; }
+    S.baixando = true; S.baixaErro = '';
+    refrescarEntregas();
+    let ok = 0;
+    try {
+      for (const a of alvos) for (const it of a.itens) { await baixarEntrega(a.n, it); ok++; refrescarEntregas(); }
+    } catch (e) {
+      S.baixaErro = String((e && e.message) || e);
+      if (manual) toast('Não baixou: ' + S.baixaErro, 'erro');
+    } finally {
+      S.baixando = false;
+      refrescarEntregas();
+    }
+    if (ok && manual) toast(ok + ' arquivo(s) baixado(s) ✓');
+  }
+  /** Arquivos de negócios que saíram da carteira, ou versões antigas (o id mudou), saem do aparelho. */
+  async function limparEntregasObsoletas() {
+    if (!S.srv.negocios.length) return; // carteira vazia/ausente: não apaga nada por precaução
+    const validos = {};
+    S.srv.negocios.forEach((n) => { ((n.entrega && n.entrega.itens) || []).forEach((i) => { if (i && i.id) validos[L.chaveEntrega(n.id, i.slot)] = i.id; }); });
+    for (const ch of Object.keys(S.entregas)) {
+      if (validos[ch] === S.entregas[ch].id) continue;
+      try { await DB.apagar('entregaveis', ch); delete S.entregas[ch]; } catch (e) { /* tenta na próxima */ }
+    }
+  }
+  function abrirEntrega(chave) {
+    const e = S.entregas[chave];
+    if (!e) { toast('Arquivo ainda não está no aparelho.', 'erro'); return; }
+    const url = URL.createObjectURL(e.blob);
+    const visualizavel = /^(application\/pdf|image\/)/.test(e.mime || '');
+    if (visualizavel) window.open(url, '_blank');
+    else { const a = h('a', { href: url, download: e.nome }); document.body.append(a); a.click(); a.remove(); }
+    setTimeout(() => URL.revokeObjectURL(url), 120000);
+  }
+  async function compartilharEntrega(chave) {
+    const e = S.entregas[chave];
+    if (!e) return;
+    const arquivo = new File([e.blob], e.nome, { type: e.mime });
+    try {
+      if (navigator.canShare && navigator.canShare({ files: [arquivo] })) await navigator.share({ files: [arquivo], title: e.nome });
+      else abrirEntrega(chave);
+    } catch (err) { if (err && err.name !== 'AbortError') toast('Não consegui compartilhar: ' + err.message, 'erro'); }
+  }
+  function cardEntrega(n, titulo) {
+    const itens = L.itensEntrega(n);
+    if (!itens.length) return h('div', { class: 'card', id: 'card-entrega' }, h('h2', null, titulo), h('p', { class: 'ajuda' }, 'A engenharia ainda não entregou arquivos para este negócio.'));
+    const pend = L.entregaPendente(n, S.entregas);
+    const linhas = itens.map((i) => {
+      const ch = L.chaveEntrega(n.id, i.slot), g = S.entregas[ch], ok = !!g && g.id === i.id;
+      return h('div', { class: 'entrega-linha', 'data-slot': i.slot },
+        h('div', { class: 'entrega-nome' }, L.rotuloSlot(i.slot)),
+        h('div', { class: 'ajuda' }, (i.nome || '') + (i.bytes ? ' · ' + L.fmtBytes(i.bytes) : '')),
+        h('div', { class: 'reg-acoes' },
+          ok ? h('span', { class: 'estado ok' }, 'no aparelho ✓') : h('span', { class: 'estado atencao' }, S.baixando ? 'baixando…' : 'ainda não baixado'),
+          ok ? h('button', { class: 'btn pequeno primario', type: 'button', 'data-acao': 'abrir-entrega', onclick: () => abrirEntrega(ch) }, 'Abrir') : null,
+          ok && navigator.canShare ? h('button', { class: 'btn pequeno', type: 'button', onclick: () => compartilharEntrega(ch) }, 'Compartilhar') : null));
     });
+    const quando = n.entrega && n.entrega.quando ? ' · entregue em ' + L.fmtQuando(n.entrega.quando) : '';
+    return h('div', { class: 'card', id: 'card-entrega' }, h('h2', null, titulo),
+      h('div', { class: 'ajuda' }, 'Entrega v' + (n.entrega.versao || 1) + quando + '. Depois de baixados, os arquivos abrem sem internet.'),
+      linhas,
+      pend.length ? h('div', { class: 'reg-acoes' }, h('button', { class: 'btn primario', type: 'button', id: 'btn-baixar-entrega', disabled: S.baixando ? true : null, onclick: () => baixarPendentes(n, true) }, S.baixando ? 'Baixando…' : 'Baixar ' + (pend.length > 1 ? 'tudo (' + pend.length + ')' : 'arquivo'))) : null,
+      S.baixaErro ? h('div', { class: 'ajuda msg-erro' }, 'Último erro: ' + S.baixaErro) : null);
+  }
+  /** Atualiza as telas que mostram arquivos entregues, sem mexer no formulário em digitação. */
+  function refrescarEntregas() {
+    if (S.tela === 'ficha') renderFicha();
+    else if (S.tela === 'visita') { const c = $('#card-entrega'); if (c && S.draft.negocioSel && negocioPorId(S.draft.negocioSel)) c.replaceWith(cardEntrega(negocioPorId(S.draft.negocioSel), 'Arquivos recebidos de Projetos')); }
+    else if (S.tela === 'config') renderConfig();
   }
 
-  /* ---------------- carga dos dados ---------------- */
-
-  function aplicarDados(d, doCache) {
-    S.dados = d;
-    S.visitas = d.visitas || [];
-    S.defs = d.defs || S.defs;
-    S.perfil = d.perfil || S.perfil;
-    S.lixeiraN = d.lixeira || 0;
-    var ids = {};
-    S.visitas.forEach(function (v) { ids[v.id] = true; });
-    Object.keys(S.sel).forEach(function (i) { if (!ids[i]) delete S.sel[i]; });
-    S.ultimaCarga = Date.now();
-    if (!doCache) gravarCache(d);
+  /* ---------- avisos de alteração (escritório/administrador) com "Ciente" ---------- */
+  const avisosPend = () => L.avisosPendentes(S.avisos, S.vistos);
+  const negocioDoAviso = (a) => S.lista.find((n) => L.avisosDoNegocio([a], n).length) || null;
+  function marcarCiente(ids) {
+    (Array.isArray(ids) ? ids : [ids]).forEach((id) => { S.vistos[id] = true; });
+    const lista = Object.keys(S.vistos).slice(-400);
+    S.vistos = {};
+    lista.forEach((k) => { S.vistos[k] = true; });
+    DB.put('meta', lista, 'avisos_vistos').catch(() => {});
     renderTudo();
-    if (S.aberta && !S.editando) renderDetalhe();
+  }
+  function linhaAviso(a, comNegocio) {
+    const t = L.textoAviso(a);
+    const n = comNegocio ? negocioDoAviso(a) : null;
+    return h('div', { class: 'linha-acao aviso', 'data-aviso': a.id },
+      comNegocio ? h('strong', null, n ? L.rotuloNegocio(n) : (a.rotulo || 'Negócio')) : null,
+      h('span', null, t.titulo + (t.quando ? ' · ' + t.quando : '')),
+      t.detalhe ? h('span', null, t.detalhe) : null,
+      h('div', { class: 'reg-acoes' },
+        n ? h('button', { class: 'btn pequeno', type: 'button', 'data-acao': 'ver-negocio', onclick: () => abrirFicha(n.id, S.tela) }, 'Ver negócio') : null,
+        h('button', { class: 'btn pequeno primario', type: 'button', 'data-acao': 'ciente', onclick: () => marcarCiente(a.id) }, 'Ciente')));
+  }
+  function cardAvisos(avisos, o) {
+    if (!avisos.length) return null;
+    const vis = o.limite ? avisos.slice(0, o.limite) : avisos;
+    return h('div', { class: 'card em-andamento', id: o.id },
+      h('h2', null, o.titulo + ' (' + avisos.length + ')'),
+      vis.map((a) => linhaAviso(a, o.comNegocio)),
+      avisos.length > 1 ? h('button', { class: 'link', type: 'button', 'data-acao': 'ciente-todos', onclick: () => marcarCiente(avisos.map((a) => a.id)) }, 'Ciente em todos (' + avisos.length + ')') : null);
   }
 
-  function gravarCache(d) {
-    if (gravarLS(CH_FEED, { quando: Date.now(), dados: d })) return;
-    var menor = Object.assign({}, d, { visitas: (d.visitas || []).slice(0, 60) });
-    gravarLS(CH_FEED, { quando: Date.now(), dados: menor });
+  /* ---------- peças de lista ---------- */
+  function tagData(data) {
+    const e = L.acaoVencida(data);
+    return e === 'vencida' ? h('span', { class: 'estado erro' }, 'vencida') : e === 'hoje' ? h('span', { class: 'estado atencao' }, 'hoje') : null;
   }
+  /** Valores do negócio sempre com o custo por hectare: projeto vigente, valor apresentado e valor fechado. */
+  function linhasValores(n) {
+    const c = n.campos || {}, area = L.areaDoNegocio(n), out = [];
+    if (L.temValorProjeto(n.projeto)) { const rs = L.valorPorHa(n.projeto); out.push('Projeto: ' + L.fmtReais(n.projeto.valor_total) + (rs ? ' · ' + L.fmtReais(rs) + '/ha' : ' · R$/ha: sem área do projeto')); }
+    if (typeof c.valor_apresentado === 'number' && c.valor_apresentado > 0) out.push('Apresentado: ' + L.valorComHa(c.valor_apresentado, area));
+    if (typeof c.valor_fechado === 'number' && c.valor_fechado > 0) out.push('Fechado: ' + L.valorComHa(c.valor_fechado, area));
+    return out;
+  }
+  function itemLista(n, o) {
+    o = o || {};
+    const c = n.campos || {};
+    const e = L.etapaDe(n), sub = L.substatusDe(n);
+    const nAvisos = L.avisosDoNegocio(avisosPend(), n).length;
+    const aoClicar = o.destino ? () => iniciarVisita(n.id, o.destino) : () => abrirFicha(n.id, S.tela);
+    return h('button', { type: 'button', class: 'neg', 'data-id': n.id, onclick: aoClicar },
+      h('div', { class: 'neg-nome' }, L.rotuloNegocio(n)),
+      h('div', { class: 'neg-linha' },
+        e && !o.semEtapa ? h('span', { class: 'estado' }, L.rotuloEtapa(e)) : null,
+        sub ? h('span', { class: 'estado ' + (sub === L.SUB_PRONTO ? 'ok' : 'atencao'), 'data-selo': 'situacao' }, sub) : null,
+        nAvisos ? h('span', { class: 'estado atencao', 'data-selo': 'alterado' }, 'alterado pelo escritório') : null,
+        !n.srv ? h('span', { class: 'estado atencao' }, 'aguardando liberação') : null,
+        n.srv && n.naoLiberadas.length ? h('span', { class: 'estado atencao' }, n.naoLiberadas.length + ' visita' + (n.naoLiberadas.length > 1 ? 's' : '') + ' não liberada' + (n.naoLiberadas.length > 1 ? 's' : '')) : null,
+        L.itensEntrega(n).length && L.projetoPronto(n) ? h('span', { class: 'estado ok' }, L.itensEntrega(n).length + ' arquivo' + (L.itensEntrega(n).length > 1 ? 's' : '') + ' de Projetos') : null),
+      linhasValores(n).map((t) => h('div', { class: 'neg-proj' }, t)),
+      c.proxima_acao || c.proxima_acao_data
+        ? h('div', { class: 'neg-acao' }, '➜ ' + (c.proxima_acao || 'Próxima ação') + (c.proxima_acao_data ? ' · ' + L.fmtDataBR(c.proxima_acao_data) : '') + ' ', tagData(c.proxima_acao_data))
+        : null);
+  }
+  const listaVazia = (txt) => h('div', { class: 'vazio pequeno' }, txt);
 
-  function carregar(silencioso) {
-    if (S.carregando || !S.cfg) return Promise.resolve();
-    S.carregando = true;
-    $('btn-atualizar').disabled = true;
-    if (!silencioso && !S.visitas.length) { limpar($('lista')).appendChild(h('div', { class: 'carregando', texto: 'Carregando visitas…' })); }
-    return api('feed', { app_url: urlDoApp() }).then(function (r) {
-      S.carregando = false;
-      $('btn-atualizar').disabled = false;
-      if (!r.ok) return tratarErroFeed(r);
-      S.offline = false;
-      faixa(r.truncado ? 'Mostrando as ' + r.visitas.length + ' visitas mais recentes (todas as pendentes aparecem).' : '');
-      // "nova" = pendente cujo id o administrador nunca viu neste aparelho (restaurar ou desfazer não contam como novas)
-      var novas = S.idsVistos ? L.novasPendentes(S.idsVistos, r.visitas) : [];
-      aplicarDados(r, false);
-      var vistos = {};
-      (S.idsVistos || []).concat(S.visitas.map(function (v) { return v.id; })).forEach(function (i) { vistos[i] = true; });
-      S.idsVistos = Object.keys(vistos);
-      if (novas.length) {
-        toast(novas.length === 1 ? '1 visita nova para liberar.' : novas.length + ' visitas novas para liberar.');
-        try { if (navigator.vibrate) navigator.vibrate(120); } catch (e) { /* sem vibração */ }
-      }
+  /* ---------- tela: Funil (início) ---------- */
+  const ICONE_ETAPA = { 'Prospecção': '🌱', 'Oportunidade Mapeada': '📍', 'Projetos': '📐', 'Apresentação': '🎯', 'Negociação': '🤝', 'Fechamento': '✅', 'Perdidos': '✖', 'Arquivado': '🗄' };
+  function abrirEtapa(e) { S.etapaTela = e; mostrarTela('etapa'); }
+
+  function renderFunil() {
+    const raiz = $('#view-funil');
+    const venc = L.acoesVencidas(S.lista);
+    const cont = L.contagemPorEtapa(S.lista), sub = L.subListasProjetos(S.lista);
+    const emAndamento = S.draft && S.draft.negocioSel && S.draft.destino && draftTemConteudo();
+    const nomeAndamento = emAndamento ? (S.draft.negocioSel === 'NOVO' ? 'novo negócio' : (negocioPorId(S.draft.negocioSel) ? L.rotuloNegocio(negocioPorId(S.draft.negocioSel)) : 'negócio')) + ' · ' + S.draft.destino : '';
+    const cartoes = L.ETAPAS.map((e) => {
+      const nAbaixo = e.v === 'Projetos' && cont.Projetos ? sub.aguardando.length + ' aguardando · ' + sub.pronto.length + ' pronto' + (sub.pronto.length === 1 ? '' : 's') : '';
+      return h('button', { type: 'button', class: 'etapa-card' + (cont[e.v] ? '' : ' vazia'), 'data-etapa': e.v, onclick: () => abrirEtapa(e.v) },
+        h('span', { class: 'etapa-num' }, ICONE_ETAPA[e.v] + ' ' + e.n),
+        h('span', { class: 'etapa-nome' }, e.t),
+        h('span', { class: 'etapa-cont', 'data-cont': e.v }, String(cont[e.v])),
+        nAbaixo ? h('span', { class: 'etapa-sub' }, nAbaixo) : null);
     });
+    montar(raiz,
+      h('div', { class: 'card' },
+        h('div', { class: 'reg-acoes' },
+          h('button', { class: 'btn', id: 'btn-sync', type: 'button', onclick: () => { sincronizar(true); enviarPendentes(); } }, '↻ Atualizar')),
+        h('div', { class: 'ajuda', id: 'sync-info' }, textoSync())),
+      cardAvisos(avisosPend(), { id: 'card-avisos', titulo: 'Avisos do escritório', comNegocio: true, limite: 5 }),
+      emAndamento ? h('div', { class: 'card em-andamento', id: 'card-andamento' }, h('h2', null, 'Visita em andamento'), h('div', null, nomeAndamento),
+        h('div', { class: 'reg-acoes' }, h('button', { class: 'btn primario pequeno', type: 'button', id: 'btn-continuar', onclick: () => iniciarVisita(S.draft.negocioSel, S.draft.destino) }, 'Continuar'),
+          h('button', { class: 'btn pequeno perigo', type: 'button', onclick: () => { descartarVisita(); } }, 'Descartar'))) : null,
+      venc.length ? h('div', { class: 'card alerta-acoes', id: 'card-vencidas' }, h('h2', null, 'Ações vencidas ou de hoje (' + venc.length + ')'),
+        venc.slice(0, 5).map((x) => h('button', { type: 'button', class: 'linha-acao', 'data-id': x.n.id, onclick: () => abrirFicha(x.n.id, 'funil') },
+          h('strong', null, L.rotuloNegocio(x.n)),
+          h('span', null, (x.n.campos.proxima_acao || 'Próxima ação') + ' · ' + L.fmtDataBR(x.n.campos.proxima_acao_data) + ' ', tagData(x.n.campos.proxima_acao_data)))),
+        venc.length > 5 ? h('button', { class: 'link', type: 'button', onclick: () => { S.filtro = { busca: '', municipio: '', etapa: '', vencidas: true }; mostrarTela('lista'); } }, 'Ver todas (' + venc.length + ')') : null) : null,
+      h('div', { class: 'funil-titulo' }, 'Funil de vendas', h('span', { class: 'ajuda' }, ' · toque na etapa')),
+      h('div', { class: 'funil-grade', id: 'funil-grade' }, cartoes),
+      cont[''] ? h('button', { type: 'button', class: 'etapa-card sem-etapa', 'data-etapa': '', onclick: () => abrirEtapa('') },
+        h('span', { class: 'etapa-nome' }, 'Sem etapa definida'), h('span', { class: 'etapa-cont' }, String(cont['']))) : null,
+      !S.lista.length ? listaVazia('Nenhum negócio ainda. Toque em Prospecção para criar o primeiro, ou aguarde o escritório enviar a sua carteira.') : null);
   }
 
-  function tratarErroFeed(r) {
-    if (r.erro === 'codigo' || r.erro === 'sem_codigo') { mostrarConfig(r.msg); return; }
-    if (r.erro === 'rede') {
-      S.offline = true;
-      var c = lerLS(CH_FEED);
-      var quando = c && c.quando ? new Date(c.quando) : null;
-      faixa('Sem conexão. ' + (quando ? 'Mostrando os dados de ' + L.quandoCurto(quando.getFullYear() + '-' + String(quando.getMonth() + 1).padStart(2, '0') + '-' + String(quando.getDate()).padStart(2, '0') + ' ' + String(quando.getHours()).padStart(2, '0') + ':' + String(quando.getMinutes()).padStart(2, '0')) + '. ' : '') + 'Alterações ficam indisponíveis até voltar a internet.', false);
-      if (!S.visitas.length) limpar($('lista')).appendChild(h('div', { class: 'vazio', texto: 'Sem conexão e sem dados guardados. Toque em ⟳ para tentar de novo.' }));
-      else renderTudo();
+  /* ---------- tela: uma etapa do funil ---------- */
+  const TITULO_LISTA = { 'Prospecção': 'Lista Prospecção', 'Oportunidade Mapeada': 'Em Oportunidade Mapeada', 'Projetos': 'Em Projetos', 'Apresentação': 'Já em Apresentação',
+    'Negociação': 'Em Negociação', 'Fechamento': 'Negócios fechados', 'Perdidos': 'Lista de perdidos', 'Arquivado': 'Lista de arquivados' };
+  function renderEtapa() {
+    const raiz = $('#view-etapa');
+    const e = S.etapaTela;
+    const voltar = h('div', { class: 'barra-voltar' }, h('button', { class: 'btn pequeno', type: 'button', id: 'btn-etapa-voltar', onclick: () => mostrarTela('funil') }, '← Funil'));
+    if (e === '') {
+      montar(raiz, voltar, h('div', { class: 'card' }, h('h2', null, 'Sem etapa definida'), h('p', { class: 'ajuda' }, 'Negócios que ainda não têm etapa no funil. Abra o negócio e escolha para onde ele vai.'),
+        L.negociosSemEtapa(S.lista).map((n) => itemLista(n, { semEtapa: true }))));
       return;
     }
-    faixa(r.msg || 'Não consegui carregar as visitas.', true);
-    if (!S.visitas.length) limpar($('lista')).appendChild(h('div', { class: 'vazio', texto: 'Não consegui carregar as visitas.' }));
-  }
-
-  /* ---------------- tela principal ---------------- */
-
-  function renderTudo() { renderFiltros(); renderVendedores(); renderLista(); renderLote(); atualizarMarcadores(); }
-
-  function renderFiltros() {
-    var c = L.contarStatus(S.visitas), el = limpar($('filtros'));
-    [['Pendente', 'Pendentes', c.Pendente], ['Liberada', 'Liberadas', c.Liberada], ['Rejeitada', 'Rejeitadas', c.Rejeitada], ['', 'Todas', S.visitas.length]].forEach(function (x) {
-      el.appendChild(h('button', {
-        type: 'button', class: 'chip', 'aria-pressed': S.filtro.status === x[0] ? 'true' : 'false', 'data-status': x[0],
-        onclick: function () { S.filtro.status = x[0]; renderFiltros(); renderLista(); },
-      }, [x[1], h('span', { class: 'n', texto: String(x[2]) })]));
+    const def = L.ETAPAS.find((x) => x.v === e);
+    const grupos = L.origensDaEtapa(S.lista, e);
+    const emEtapa = L.negociosDaEtapa(S.lista, e);
+    const blocos = [];
+    if (e === 'Prospecção') blocos.push(h('div', { class: 'card' }, h('button', { class: 'btn grande primario', id: 'btn-novo-negocio', type: 'button', onclick: () => iniciarVisita('NOVO', 'Prospecção') }, '➕ Criar novo negócio')));
+    grupos.forEach((g, i) => {
+      blocos.push(h('div', { class: 'card grupo', 'data-grupo': g.titulo },
+        h('h2', null, g.titulo + ' (' + g.itens.length + ')'),
+        g.itens.length ? h('div', { class: 'lista-itens' }, g.itens.map((n) => itemLista(n, { destino: e, semEtapa: g.de !== 'várias' && g.de !== 'Arquivado' ? true : false }))) : listaVazia('Nenhum negócio aqui.'),
+        g.ocultos ? h('p', { class: 'ajuda' }, g.ocultos + ' em Projetos ainda aguardando o projeto da engenharia (aparecem aqui quando o projeto ficar pronto).') : null));
     });
+    if (e === 'Projetos') {
+      const s = L.subListasProjetos(S.lista);
+      blocos.push(h('div', { class: 'card grupo', 'data-grupo': 'Aguardando Projetos' }, h('h2', null, 'Aguardando Projetos (' + s.aguardando.length + ')'),
+        s.aguardando.length ? h('div', { class: 'lista-itens' }, s.aguardando.map((n) => itemLista(n, { semEtapa: true }))) : listaVazia('Nenhum negócio aguardando a engenharia.')));
+      blocos.push(h('div', { class: 'card grupo', 'data-grupo': 'Projeto Pronto' }, h('h2', null, 'Projeto pronto (' + s.pronto.length + ')'),
+        s.pronto.length ? h('div', { class: 'lista-itens' }, s.pronto.map((n) => itemLista(n, { semEtapa: true }))) : listaVazia('Nenhum projeto pronto ainda.')));
+    } else {
+      blocos.push(h('div', { class: 'card grupo', 'data-grupo': TITULO_LISTA[e] }, h('h2', null, TITULO_LISTA[e] + ' (' + emEtapa.length + ')'),
+        emEtapa.length ? h('div', { class: 'lista-itens' }, emEtapa.map((n) => itemLista(n, { semEtapa: true }))) : listaVazia('Nenhum negócio nesta etapa.')));
+    }
+    montar(raiz, voltar, h('div', { class: 'etapa-cabecalho' }, h('span', { class: 'etapa-num' }, ICONE_ETAPA[e] + ' ' + def.n), h('strong', null, def.t)), ...blocos);
   }
 
-  function renderVendedores() {
-    var sel = $('filtro-vendedor'), lista = (S.dados && S.dados.vendedores) || [];
-    limpar(sel);
-    sel.appendChild(h('option', { value: '', texto: 'Vendedor: todos' }));
-    lista.forEach(function (n) { sel.appendChild(h('option', { value: n, texto: n })); });
-    sel.value = lista.indexOf(S.filtro.vendedor) >= 0 ? S.filtro.vendedor : '';
-    if (sel.value !== S.filtro.vendedor) S.filtro.vendedor = sel.value;
+  /* ---------- tela: Negócios (busca e filtros sobre a carteira inteira) ---------- */
+  const filtroAtivo = () => !!(S.filtro.busca || S.filtro.municipio || S.filtro.etapa || S.filtro.vencidas);
+  function renderItensLista() {
+    const caixa = document.getElementById('lista-itens');
+    if (!caixa) return;
+    const vistos = L.filtrarNegocios(S.lista, S.filtro);
+    const cont = document.getElementById('lista-contagem');
+    const lim = document.getElementById('btn-limpar-filtros');
+    if (lim) lim.hidden = !filtroAtivo();
+    if (cont) cont.textContent = filtroAtivo() ? vistos.length + ' de ' + S.lista.length + ' negócios' : S.lista.length + ' negócio' + (S.lista.length === 1 ? '' : 's');
+    if (!S.lista.length) caixa.replaceChildren(h('div', { class: 'vazio' }, 'Nenhum negócio ainda. O escritório envia os negócios da sua carteira; ou crie um em Funil → Prospecção.'));
+    else if (!vistos.length) caixa.replaceChildren(h('div', { class: 'vazio' }, 'Nenhum negócio com esses filtros.'));
+    else caixa.replaceChildren(...vistos.map((n) => itemLista(n)));
   }
-
   function renderLista() {
-    var vis = L.filtrar(S.visitas, S.filtro), el = limpar($('lista'));
-    var res = limpar($('resumo-lista'));
-    res.appendChild(h('span', { texto: vis.length === 1 ? '1 visita' : vis.length + ' visitas' }));
-    if (vis.length > 1 && !S.offline) {
-      var todas = vis.every(function (v) { return S.sel[v.id]; });
-      res.appendChild(document.createTextNode(' · '));
-      res.appendChild(h('button', {
-        type: 'button', class: 'b-sec', id: 'sel-todas', style: 'min-height:32px;padding:0 10px;font-size:.8rem',
-        texto: todas ? 'Limpar seleção' : 'Selecionar todas',
-        onclick: function () { vis.forEach(function (v) { if (todas) delete S.sel[v.id]; else S.sel[v.id] = true; }); renderLista(); renderLote(); },
-      }));
-    }
-    if (!vis.length) {
-      var semFiltro = !S.filtro.busca && !S.filtro.vendedor;
-      el.appendChild(h('div', { class: 'vazio', texto: S.filtro.status === 'Pendente' && semFiltro ? 'Nenhuma visita pendente. Tudo em dia.' : 'Nenhuma visita encontrada com esses filtros.' }));
-      return;
-    }
-    vis.forEach(function (v) { el.appendChild(cartaoVisita(v)); });
+    const raiz = $('#view-lista');
+    const muns = L.municipiosDisponiveis(S.lista), etapas = L.etapasDisponiveis(S.lista);
+    const busca = h('input', { type: 'text', id: 'busca', value: S.filtro.busca, placeholder: 'Buscar cliente, fazenda, município ou telefone', autocomplete: 'off', 'aria-label': 'Buscar negócio',
+      oninput: (e) => { S.filtro.busca = e.target.value; renderItensLista(); } });
+    const selMun = h('select', { id: 'f-municipio', 'aria-label': 'Filtrar por município', onchange: (e) => { S.filtro.municipio = e.target.value; renderLista(); } },
+      h('option', { value: '' }, 'Todos os municípios'), muns.map((m) => h('option', { value: m }, m)));
+    selMun.value = S.filtro.municipio;
+    const selEt = h('select', { id: 'f-etapa', 'aria-label': 'Filtrar por etapa', onchange: (e) => { S.filtro.etapa = e.target.value; renderLista(); } },
+      h('option', { value: '' }, 'Todas as etapas'), etapas.map((x) => h('option', { value: x.v }, x.t)));
+    selEt.value = S.filtro.etapa;
+    const chkV = h('input', { type: 'checkbox', id: 'f-vencidas', checked: S.filtro.vencidas ? true : null, onchange: (e) => { S.filtro.vencidas = e.target.checked; renderLista(); } });
+    montar(raiz,
+      h('div', { class: 'card filtros' }, busca,
+        h('div', { class: 'filtros-linha' }, selMun, selEt),
+        h('label', { class: 'check pequeno' }, chkV, h('span', null, 'Só ações vencidas ou de hoje')),
+        h('button', { class: 'link', type: 'button', id: 'btn-limpar-filtros', hidden: !filtroAtivo(), onclick: () => { S.filtro = { busca: '', municipio: '', etapa: '', vencidas: false }; renderLista(); } }, 'Limpar filtros')),
+      h('div', { class: 'ajuda', id: 'lista-contagem' }),
+      h('div', { id: 'lista-itens', class: 'lista-itens' }));
+    renderItensLista();
   }
 
-  function cartaoVisita(v) {
-    var c = v.campos || {}, defEtapa = S.defs.campos.filter(function (d) { return d.key === 'etapa'; })[0];
-    var sub = [v.cliente ? v.fazenda : '', v.municipio].filter(Boolean).join(' · ');
-    var meta = [
-      h('span', { class: 'selo ' + v.status, texto: v.status }),
-      h('span', { texto: L.quandoCurto(v.quando) }),
-      h('span', { texto: v.vendedor }),
-    ];
-    if (v.lancamento && v.lancamento !== 'Campo') meta.push(h('span', { class: 'selo neutro', texto: v.lancamento }));
-    if (v.prospect_novo) meta.push(h('span', { class: 'selo neutro', texto: 'Prospect novo' }));
-    if (v.revisar) meta.push(h('span', { class: 'selo aviso', texto: 'a conferir' }));
-    if (c.etapa && defEtapa) meta.push(h('span', { class: 'selo neutro', texto: L.rotuloOpcao(defEtapa, c.etapa) }));
-    if (c.probabilidade) meta.push(h('span', { 'aria-label': 'Probabilidade ' + c.probabilidade + ' de 5', texto: L.estrelas(c.probabilidade) }));
-    var valor = L.textoValorProjeto(v.projeto);
-    var corpo = h('div', { class: 'v-corpo', role: 'button', tabindex: '0', 'aria-label': 'Abrir visita de ' + nomeDe(v) }, [
-      h('div', { class: 'v-nome', texto: nomeDe(v) }),
-      sub ? h('div', { class: 'v-sub', texto: sub }) : null,
-      h('div', { class: 'v-meta' }, meta),
-      valor ? h('div', { class: 'v-valor', texto: valor }) : null,
-      c.assunto ? h('div', { class: 'v-assunto', texto: c.assunto }) : null,
-    ]);
-    var abrir = function () { abrirDetalhe(v.id); };
-    corpo.addEventListener('click', abrir);
-    corpo.addEventListener('keydown', function (ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); abrir(); } });
-    var cx = h('input', { type: 'checkbox', checked: !!S.sel[v.id], 'aria-label': 'Selecionar ' + nomeDe(v), disabled: S.offline });
-    cx.addEventListener('change', function () { if (cx.checked) S.sel[v.id] = true; else delete S.sel[v.id]; cartao.classList.toggle('marcada', cx.checked); renderLote(); renderLista_resumoSomente(); });
-    var cartao = h('article', { class: 'visita st-' + v.status + (S.sel[v.id] ? ' marcada' : ''), 'data-id': v.id }, [
-      h('div', { class: 'v-topo' }, [h('label', { class: 'v-sel' }, [cx]), corpo]),
-    ]);
-    if (v.status === 'Pendente') {
-      cartao.appendChild(h('div', { class: 'v-acoes' }, [
-        h('button', { type: 'button', class: 'b-ok', texto: 'Liberar', disabled: S.offline, onclick: function () { aplicarStatus([v.id], 'Liberada'); } }),
-        h('button', { type: 'button', class: 'b-no', texto: 'Rejeitar', disabled: S.offline, onclick: function () { aplicarStatus([v.id], 'Rejeitada'); } }),
-      ]));
-    }
-    return cartao;
-  }
+  /* ---------- tela: Ficha do negócio (somente leitura + ações do funil) ---------- */
+  function abrirFicha(id, de) { S.fichaId = id; S.fichaDe = de === 'funil' || de === 'etapa' || de === 'lista' ? de : (S.fichaDe || 'lista'); mostrarTela('ficha'); }
+  const linhaFicha = (rot, valor, extra) => (valor ? h('div', { class: 'lin' }, h('span', { class: 'k' }, rot), h('span', { class: 'v' }, valor, extra || null)) : null);
+  const numOuNull = (x) => (typeof x === 'number' && isFinite(x) ? x : null);
 
-  /** Atualiza só o botão "Selecionar todas / Limpar seleção" sem refazer a lista inteira. */
-  function renderLista_resumoSomente() {
-    var b = $('sel-todas');
-    if (!b) return;
-    var vis = L.filtrar(S.visitas, S.filtro);
-    b.textContent = vis.every(function (v) { return S.sel[v.id]; }) ? 'Limpar seleção' : 'Selecionar todas';
-  }
-
-  function renderLote() {
-    var ids = Object.keys(S.sel), barra = $('barra-lote');
-    barra.hidden = !ids.length || !$('tela-config').hidden || S.aba !== 'visitas';
-    $('lote-texto').textContent = ids.length === 1 ? '1 visita selecionada' : ids.length + ' visitas selecionadas';
-    ['lote-liberar', 'lote-rejeitar', 'lote-excluir'].forEach(function (i) { $(i).disabled = S.offline || S.ocupado; });
-  }
-
-  /* ---------------- ações ---------------- */
-
-  function travar(sim) { S.ocupado = sim; renderLote(); document.body.style.cursor = sim ? 'progress' : ''; }
-
-  /** Muda a situação das visitas (em blocos de até 50). Guarda a situação anterior para o "Desfazer". */
-  function aplicarStatus(ids, novo, semDesfazer) {
-    if (S.offline) { toast('Sem conexão: não dá para alterar agora.', true); return Promise.resolve(false); }
-    if (S.ocupado || !ids.length) return Promise.resolve(false);
-    var anteriores = L.agruparPorStatus(todasVisitas(), ids);
-    travar(true);
-    var feitas = 0, naoAch = 0;
-    var cadeia = Promise.resolve(null);
-    L.dividir(ids, MAX_LOTE).forEach(function (lote) {
-      cadeia = cadeia.then(function (falha) {
-        if (falha) return falha;
-        return api('status', { ids: lote, status: novo }).then(function (r) {
-          if (!r.ok) return r;
-          guardarVisitas(r.visitas || []);
-          feitas += r.alteradas || 0; naoAch += (r.nao_encontradas || []).length;
-          return null;
-        });
-      });
-    });
-    return cadeia.then(function (falha) {
-      travar(false);
-      if (falha) {
-        if (falha.erro === 'codigo') { mostrarConfig(falha.msg); return false; }
-        toast(falha.msg || 'Não consegui alterar.', true);
-        if (feitas) { renderTudo(); }
-        return false;
-      }
-      ids.forEach(function (i) { delete S.sel[i]; });
-      renderTudo();
-      if (S.aberta && !S.editando) renderDetalhe();
-      alterou();
-      var msg = L.textoAplicado(novo, feitas) + '. O BI atualiza em até 10 min.';
-      if (naoAch) { msg = naoAch + ' não encontrada(s) (talvez excluída). ' + msg; carregar(true); }
-      toast(msg, false, semDesfazer ? null : { rotulo: 'Desfazer', fn: function () { desfazerStatus(anteriores); } });
-      return true;
-    });
-  }
-
-  function desfazerStatus(anteriores) {
-    var passos = Object.keys(anteriores).filter(function (s) { return L.STATUS.indexOf(s) >= 0; });
-    passos.reduce(function (p, s) { return p.then(function () { return aplicarStatus(anteriores[s], s, true); }); }, Promise.resolve());
-  }
-
-  function excluirVisitas(ids) {
-    if (S.offline) { toast('Sem conexão: não dá para excluir agora.', true); return Promise.resolve(false); }
-    if (S.ocupado || !ids.length) return Promise.resolve(false);
-    travar(true);
-    var excluidas = [];
-    var cadeia = Promise.resolve(null);
-    L.dividir(ids, MAX_LOTE).forEach(function (lote) {
-      cadeia = cadeia.then(function (falha) {
-        if (falha) return falha;
-        return api('excluir', { ids: lote }).then(function (r) {
-          if (!r.ok) return r;
-          excluidas = excluidas.concat(r.excluidas || []);
-          S.visitas = L.remover(S.visitas, r.excluidas || []);
-          (r.excluidas || []).forEach(function (i) { delete S.extras[i]; });
-          return (r.recusadas || []).length ? { ok: false, msg: 'Uma visita é grande demais para a lixeira e não foi excluída.' } : null;
-        });
-      });
-    });
-    return cadeia.then(function (falha) {
-      travar(false);
-      excluidas.forEach(function (i) { delete S.sel[i]; });
-      S.lixeiraN += excluidas.length;
-      renderTudo();
-      if (excluidas.length) alterou();
-      if (falha) toast(falha.msg || 'Não consegui excluir.', true);
-      if (excluidas.length) {
-        toast(excluidas.length === 1 ? '1 visita excluída. Está na lixeira.' : excluidas.length + ' visitas excluídas. Estão na lixeira.', false, { rotulo: 'Desfazer', fn: function () { restaurar(excluidas); } });
-        carregar(true);
-      }
-      return !falha;
-    });
-  }
-
-  function restaurar(ids) {
-    if (S.offline) { toast('Sem conexão.', true); return Promise.resolve(false); }
-    return api('restaurar', { ids: ids }).then(function (r) {
-      if (!r.ok) { toast(r.msg || 'Não consegui restaurar.', true); return false; }
-      var n = (r.restauradas || []).length;
-      S.lixeiraN = Math.max(0, S.lixeiraN - n);
-      toast(n === 1 ? '1 visita restaurada.' : n + ' visitas restauradas.');
-      carregar(true);
-      alterou();
-      return true;
-    });
-  }
-
-  /* ---------------- detalhe ---------------- */
-
-  function par(k, v, extra) {
-    if (v === '' || v === null || v === undefined) return null;
-    return h('div', { class: 'par' }, [h('span', { class: 'k', texto: k }), h('span', { class: 'v' + (extra ? ' ' + extra : '') }, [v instanceof Node ? v : String(v)])]);
-  }
-  function link(rot, url) { return url ? h('a', { href: url, target: '_blank', rel: 'noopener noreferrer', texto: rot }) : null; }
-
-  /** Bloco "Projeto lido do PDF": valor, custo por hectare (R$/ha) e números do projeto. */
-  function blocoProjeto(p) {
+  function cardProjeto(p) {
     if (!p) return null;
-    var rsha = L.rsPorHa(p);
-    return h('div', { class: 'bloco' }, [
-      h('h3', { texto: 'Projeto lido do PDF' }),
-      L.ehNum(p.valor_total) && p.valor_total > 0 ? par('Valor do projeto', h('span', { class: 'destaque', texto: L.fmtReais(p.valor_total) })) : null,
-      L.ehNum(p.valor_total) && p.valor_total > 0 && rsha ? par('Custo por hectare', h('span', { class: 'destaque', texto: L.fmtReais(rsha) + '/ha' })) : null,
-      par('Tipo', p.tipo), par('Pivôs', L.ehNum(p.n_pivos) ? L.fmtNum(p.n_pivos) : ''), par('Recalques', L.ehNum(p.n_recalques) ? L.fmtNum(p.n_recalques) : ''),
-      par('Área', L.ehNum(p.area_ha) ? L.fmtNum(p.area_ha, 1) + ' ha' : ''), par('Lances', L.ehNum(p.lances) ? L.fmtNum(p.lances) : ''),
-      par('Equipamento', L.ehNum(p.valor_equipamento) && p.valor_equipamento > 0 ? L.fmtReais(p.valor_equipamento) : ''),
-      par('PVC', L.ehNum(p.valor_pvc) && p.valor_pvc > 0 ? L.fmtReais(p.valor_pvc) : ''), par('Versão / data', [p.versao !== null && p.versao !== undefined ? 'v' + p.versao : '', L.dataBR(p.data)].filter(Boolean).join(' · ')),
-      p.avisos && p.avisos.length ? h('ul', { class: 'avisos' }, p.avisos.map(function (a) { return h('li', { texto: a }); })) : null,
-    ]);
+    const rs = L.valorPorHa(p);
+    const fatos = [];
+    if (numOuNull(p.area_ha) !== null) fatos.push(L.fmtNum(p.area_ha, 2) + ' ha');
+    if (numOuNull(p.lances) !== null) fatos.push(p.lances + ' lances');
+    if (numOuNull(p.n_pivos) !== null) fatos.push(p.n_pivos + (p.n_pivos === 1 ? ' pivô' : ' pivôs'));
+    if (numOuNull(p.n_recalques)) fatos.push(p.n_recalques + (p.n_recalques === 1 ? ' recalque' : ' recalques'));
+    if (numOuNull(p.n_equipamentos)) fatos.push(p.n_equipamentos + ' equipamento' + (p.n_equipamentos === 1 ? '' : 's'));
+    const origem = p.importado ? 'Valor importado do CRM atual (sem a planilha de equipamentos).'
+      : 'Projeto' + (p.versao ? ' v' + p.versao : '') + (p.data ? ' de ' + L.fmtDataBR(p.data) : '') + (p.tipo ? ' · ' + p.tipo : '');
+    return h('div', { class: 'card', id: 'ficha-projeto' }, h('h2', null, 'Projeto vigente'),
+      L.temValorProjeto(p) ? h('div', { class: 'proj-valores' },
+        h('div', null, h('div', { class: 'proj-rot' }, 'Valor total'), h('div', { class: 'proj-num', id: 'proj-valor' }, L.fmtReais(p.valor_total))),
+        h('div', null, h('div', { class: 'proj-rot' }, 'Custo por hectare'), h('div', { class: 'proj-num', id: 'proj-rsha' }, rs ? L.fmtReais(rs) + '/ha' : '—'))) : null,
+      fatos.length ? h('div', { class: 'proj-fatos' }, fatos.join(' · ')) : null,
+      h('div', { class: 'ajuda' }, origem));
   }
 
-  function abrirDetalhe(id) {
-    S.aberta = id; S.editando = false;
-    var corpo = h('div', { id: 'detalhe' }, []);
-    var c = abrirCamada(corpo, { cheia: true, aoFechar: function () { S.aberta = null; S.editando = false; S.camadaDetalhe = null; } });
-    S.camadaDetalhe = c;
-    renderDetalhe();
+  /** Para onde o negócio pode ir: atualizar na etapa atual + as saídas do funil (etapa desconhecida: qualquer etapa aberta ou arquivar). */
+  function acoesDoNegocio(n) {
+    const e = L.etapaDe(n);
+    const conhecida = L.ETAPA_NOMES.indexOf(e) >= 0;
+    const destinos = conhecida ? L.destinosDoNegocio(n) : L.ETAPAS_ABERTAS.concat(['Arquivado']);
+    return (conhecida ? [e] : []).concat(destinos).map((d) => ({ destino: d, texto: conhecida ? L.rotuloAcao(e, d) : 'Mover para ' + d, atualizar: d === e }));
   }
-
-  function visitaAberta() { return S.visitas.filter(function (v) { return v.id === S.aberta; })[0] || S.extras[S.aberta] || null; }
-
-  /** Visitas conhecidas pelo app: as do feed e as que vieram só pela ficha de um negócio. */
-  function todasVisitas() {
-    var ids = {};
-    S.visitas.forEach(function (v) { ids[v.id] = true; });
-    return S.visitas.concat(Object.keys(S.extras).filter(function (i) { return !ids[i]; }).map(function (i) { return S.extras[i]; }));
-  }
-  function guardarVisitas(vs) {
-    S.visitas = L.mesclar(S.visitas, vs);
-    vs.forEach(function (v) { S.extras[v.id] = v; });
-  }
-  /** Depois de qualquer alteração: a lista de negócios fica velha e a ficha aberta (se houver) é relida. */
-  function alterou() {
-    S.negociosVelhos = true;
-    if (S.fichaId) recarregarFicha();
-  }
-
-  function renderDetalhe() {
-    var raiz = $('detalhe');
-    if (!raiz) return;
-    var v = visitaAberta();
-    limpar(raiz);
-    if (!v) { raiz.appendChild(h('div', { class: 'vazio', texto: 'Esta visita não está mais na lista.' })); raiz.appendChild(h('div', { class: 'rodape-folha' }, [h('button', { type: 'button', class: 'b-sec', texto: 'Fechar', onclick: fecharTopo })])); return; }
-    var c = v.campos || {};
-    raiz.appendChild(h('div', { class: 'folha-topo' }, [h('h2', { texto: nomeDe(v) }), h('button', { type: 'button', class: 'icone', style: 'color:var(--txt)', 'aria-label': 'Fechar', texto: '✕', onclick: fecharTopo })]));
-    var corpo = h('div', { class: 'folha-corpo' }, []);
-
-    corpo.appendChild(h('div', { class: 'bloco' }, [
-      h('h3', { texto: 'Situação' }),
-      par('Situação', h('span', { class: 'selo ' + v.status, texto: v.status })),
-      par('Quando', L.quandoLongo(v.quando)), par('Vendedor', v.vendedor),
-      par('Lançamento', v.lancamento && v.lancamento !== 'Campo' ? v.lancamento + (v.lancado_por ? ' (' + v.lancado_por + ')' : '') : 'Campo'),
-      par('Negócio', v.negocio),
-      v.negocio || v.negocio_app ? h('div', { class: 'linha-botoes', style: 'margin-top:8px' }, [h('button', { type: 'button', class: 'b-sec', texto: 'Ver o negócio', onclick: function () { verNegocioDaVisita(v.negocio || v.negocio_app); } })]) : null,
-    ]));
-
-    if (v.ajuste) corpo.appendChild(h('div', { class: 'aviso-bloco', texto: 'Alteração feita pelo escritório (Editar negócio): só os campos alterados aparecem aqui. Excluir esta linha desfaz a alteração.' }));
-    else if (v.lancamento === 'Importação') corpo.appendChild(h('div', { class: 'aviso-bloco', texto: v.atualizacao_3c ? 'Atualização vinda da planilha do 3C. Não é alterada por aqui.' : 'Visita importada do 3C. Não é alterada por aqui.' }));
-    var tel = L.telefoneLink(v.telefone);
-    corpo.appendChild(h('div', { class: 'bloco' }, [
-      h('h3', { texto: 'Cliente' }), par('Cliente', v.cliente), par('Fazenda', v.fazenda), par('Município', v.municipio),
-      par('Telefone', tel ? h('a', { href: tel, texto: v.telefone }) : v.telefone), v.prospect_novo ? par('Cadastro', 'Prospect novo') : null,
-    ]));
-
-    var bp = blocoProjeto(v.projeto);
-    if (bp) corpo.appendChild(bp);
-
-    var areaV = v.projeto && L.ehNum(v.projeto.area_ha) ? Number(v.projeto.area_ha) : null;
-    var linhas = S.defs.campos.map(function (d) { return par(d.rotulo, L.textoCampoHa(d, c[d.key], areaV)); }).filter(Boolean);
-    if (linhas.length) corpo.appendChild(h('div', { class: 'bloco' }, [h('h3', { texto: v.ajuste ? 'O que foi alterado' : 'O que foi registrado' })].concat(linhas)));
-    if (v.revisar) corpo.appendChild(h('div', { class: 'bloco' }, [h('h3', { texto: 'A conferir' }), h('div', { class: 'par' }, [h('span', { class: 'v', texto: v.revisar })])]));
-
-    var links = [link('Abrir PDF do projeto', L.linkSeguro(v.pdf_url)), link('Abrir pasta', L.linkSeguro(v.pasta_url)),
-      v.gps ? link('Ver no mapa' + (v.gps.prec ? ' (±' + Math.round(v.gps.prec) + ' m)' : ''), L.mapaUrl(v.gps)) : null];
-    Object.keys(v.audios || {}).forEach(function (k) {
-      var d = S.defs.campos.filter(function (x) { return x.key === k; })[0];
-      links.push(link('Áudio: ' + (d ? d.rotulo : k), L.linkSeguro(v.audios[k])));
-    });
-    links = links.filter(Boolean);
-    if (links.length) corpo.appendChild(h('div', { class: 'bloco' }, [h('h3', { texto: 'Arquivos' }), h('div', { class: 'links' }, links)]));
-    raiz.appendChild(corpo);
-
-    var off = S.offline || S.ocupado;
-    if (v.lancamento === 'Importação' && !v.ajuste) {
-      raiz.appendChild(h('div', { class: 'rodape-folha' }, [h('div', { class: 'linha-botoes', style: 'margin-top:4px' }, [h('button', { type: 'button', class: 'b-sec', texto: 'Fechar', onclick: fecharTopo })])]));
-      return;
-    }
-    if (v.ajuste) {
-      raiz.appendChild(h('div', { class: 'rodape-folha' }, [
-        h('div', { class: 'linha-botoes', style: 'margin-top:4px' }, [
-          h('button', { type: 'button', class: 'b-sec', texto: 'Fechar', onclick: fecharTopo }),
-          h('button', { type: 'button', class: 'b-perigo', texto: 'Desfazer este ajuste', disabled: off, onclick: function () {
-            confirmar('Desfazer ajuste', 'O negócio volta aos valores de antes do ajuste na próxima rodada do Processador (até 10 min). O vendedor é avisado. A linha fica na lixeira.', 'Desfazer', true).then(function (ok) { if (ok) { fecharTopo(); excluirVisitas([v.id]); } });
-          } }),
-        ]),
-      ]));
-      return;
-    }
-    var botStatus = [];
-    if (v.status !== 'Liberada') botStatus.push(h('button', { type: 'button', class: 'b-ok', texto: 'Liberar', disabled: off, onclick: function () { aplicarStatus([v.id], 'Liberada'); } }));
-    if (v.status !== 'Rejeitada') botStatus.push(h('button', { type: 'button', class: 'b-no', texto: 'Rejeitar', disabled: off, onclick: function () { aplicarStatus([v.id], 'Rejeitada'); } }));
-    if (v.status !== 'Pendente') botStatus.push(h('button', { type: 'button', class: 'b-pend', texto: 'Voltar p/ pendente', disabled: off, onclick: function () { aplicarStatus([v.id], 'Pendente'); } }));
-    raiz.appendChild(h('div', { class: 'rodape-folha' }, [
-      h('div', { class: 'linha-botoes', style: 'margin-top:4px' }, botStatus),
-      h('div', { class: 'linha-botoes', style: 'margin-top:0' }, [
-        h('button', { type: 'button', class: 'b-sec', texto: 'Editar', disabled: off, onclick: function () { renderEdicao(); } }),
-        h('button', { type: 'button', class: 'b-perigo', texto: 'Excluir', disabled: off, onclick: function () {
-          confirmar('Excluir visita', 'A visita de ' + nomeDe(v) + ' sai da lista e dos relatórios. Fica na lixeira e pode ser restaurada.', 'Excluir', true).then(function (ok) { if (ok) { fecharTopo(); excluirVisitas([v.id]); } });
-        } }),
-      ]),
-      h('p', { class: 'nota', texto: 'Mudanças de situação, edições e exclusões aparecem no BI e nas carteiras na próxima rodada do Processador (até 10 min).' }),
-    ]));
-  }
-
-  /* ---------------- edição ---------------- */
-
-  /**
-   * Um campo do formulário. get() devolve o valor original enquanto o campo não for tocado (evita falsas mudanças).
-   * opts.area: área do projeto em ha (número ou função) — nos campos de valor mostra o R$/ha logo abaixo.
-   */
-  function campoForm(def, ini, opts) {
-    opts = opts || {};
-    var tocado = false, el, get;
-    var marcar = function () { tocado = true; };
-    var rotulo = function (extra) { return h('label', { class: 'campo' }, [def.rotulo].concat(extra)); };
-    if (def.tipo === 'multi') {
-      var caixas = def.opcoes.map(function (o) { var cx = h('input', { type: 'checkbox', value: o.v, checked: ini.indexOf(o.v) >= 0 }); cx.addEventListener('change', marcar); return cx; });
-      el = h('div', { class: 'campo' }, [h('div', { class: 'campo', style: 'margin-top:12px;font-size:.85rem;color:var(--txt2);font-weight:600', texto: def.rotulo }),
-        h('div', { class: 'multi' }, def.opcoes.map(function (o, i) { return h('label', {}, [caixas[i], o.t]); }))]);
-      get = function () { return tocado ? caixas.filter(function (c) { return c.checked; }).map(function (c) { return c.value; }) : ini; };
-      return { el: el, get: get };
-    }
-    var entrada, dica = null, refresh = null;
-    if (def.tipo === 'opcoes' || def.tipo === 'estrelas' || def.tipo === 'sim_nao') {
-      var ops = def.tipo === 'opcoes' ? def.opcoes.map(function (o) { return [o.v, o.t]; })
-        : def.tipo === 'estrelas' ? [1, 2, 3, 4, 5].map(function (n) { return [String(n), L.estrelas(n)]; }) : [['Sim', 'Sim'], ['Não', 'Não']];
-      if (ini && !ops.some(function (o) { return o[0] === ini; })) ops.push([ini, ini]);
-      var semBranco = def.obrigatorio && ini !== '';
-      entrada = h('select', {}, (semBranco ? [] : [h('option', { value: '', texto: def.obrigatorio ? '— escolha —' : '— em branco —' })]).concat(ops.map(function (o) { return h('option', { value: o[0], texto: o[1], selected: o[0] === ini }); })));
-      entrada.value = ini;
-    } else if (def.tipo === 'texto' && def.longo) {
-      entrada = h('textarea', { maxlength: '1500', value: ini });
-    } else if (def.tipo === 'mes') {
-      entrada = h('input', { type: 'month', value: /^\d{4}-\d{2}$/.test(ini) ? ini : '' });
-    } else if (def.tipo === 'data') {
-      entrada = h('input', { type: 'date', value: /^\d{4}-\d{2}-\d{2}$/.test(ini) ? ini : '' });
-    } else {
-      var num = def.tipo === 'numero' || def.tipo === 'valor';
-      entrada = h('input', { type: 'text', maxlength: def.tipo === 'texto' ? '1500' : '20', inputmode: num ? 'decimal' : null, value: ini, autocomplete: 'off', placeholder: def.tipo === 'valor' ? 'Ex.: 5.800.000' : null });
-    }
-    if (def.tipo === 'valor') {
-      var areaDe = typeof opts.area === 'function' ? opts.area : function () { return opts.area; };
-      dica = h('small', { class: 'dica-ha' });
-      refresh = function () {
-        var t = entrada.value.trim();
-        if (!t) { dica.textContent = ''; return; }
-        var n = L.parseNumeroBR(t), a = areaDe();
-        if (n === null || n < 0) dica.textContent = 'Número inválido.';
-        else if (L.ehNum(a) && Number(a) > 0) dica.textContent = L.fmtReais(n, n % 1 ? 2 : 0) + ' · ' + L.fmtReais(n / Number(a)) + '/ha (área do projeto: ' + L.fmtNum(a, 1) + ' ha)';
-        else dica.textContent = L.fmtReais(n, n % 1 ? 2 : 0) + ' · R$/ha indisponível: o negócio não tem área de projeto lida do PDF.';
-      };
-      entrada.addEventListener('input', refresh);
-      refresh();
-    }
-    entrada.addEventListener('input', marcar); entrada.addEventListener('change', marcar);
-    get = function () { return tocado ? entrada.value : ini; };
-    return { el: rotulo([entrada, dica]), get: get, entrada: entrada, refresh: refresh };
-  }
-
-  /** Mostra o motivo só quando a etapa pede (ganho, perda, descarte) e só com os motivos daquela etapa. */
-  function ligarMotivo(fe, fm) {
-    if (!fe || !fm || !fe.entrada || !fm.entrada) return;
-    function aplicar(limpa) {
-      var lista = L.motivosDaEtapa(S.defs.motivos_por_etapa, fe.entrada.value);
-      fm.el.hidden = !lista;
-      Array.prototype.forEach.call(fm.entrada.options, function (o) {
-        var fora = !!lista && o.value !== '' && lista.indexOf(o.value) < 0;
-        o.hidden = fora; o.disabled = fora;
-      });
-      if (limpa && fm.entrada.value && (!lista || lista.indexOf(fm.entrada.value) < 0)) {
-        fm.entrada.value = '';
-        fm.entrada.dispatchEvent(new Event('change'));
-      }
-    }
-    fe.entrada.addEventListener('change', function () { aplicar(true); });
-    aplicar(false);
-  }
-
-  function renderEdicao() {
-    var v = visitaAberta(), raiz = $('detalhe');
-    if (!v || !raiz) return;
-    S.editando = true;
-    limpar(raiz);
-    raiz.appendChild(h('div', { class: 'folha-topo' }, [h('h2', { texto: 'Editar · ' + nomeDe(v) }), h('button', { type: 'button', class: 'icone', style: 'color:var(--txt)', 'aria-label': 'Cancelar edição', texto: '✕', onclick: function () { S.editando = false; renderDetalhe(); } })]));
-    var campos = {}, erro = h('div', { class: 'erro-form', id: 'edit-erro', hidden: true });
-    var grupoId = h('div', { class: 'form-grupo' }, []);
-    S.defs.ident.forEach(function (d) {
-      var f = campoForm({ key: d.key, tipo: 'texto', rotulo: d.rotulo }, String(v[d.key] || ''));
-      campos[d.key] = f; grupoId.appendChild(f.el);
-    });
-    var grupo = h('div', { class: 'form-grupo' }, []);
-    L.camposVisiveis(S.defs.campos, v).forEach(function (d) {
-      var f = campoForm(d, L.valorInicial(d, v));
-      campos[d.key] = f; grupo.appendChild(f.el);
-    });
-    ligarMotivo(campos.etapa, campos.motivo);
-    raiz.appendChild(h('div', { class: 'folha-corpo' }, [
-      h('p', { class: 'nota', texto: 'Mudanças valem para os relatórios depois da próxima rodada do Processador (até 10 min). O que foi dito na visita não pode ser deixado em branco: troque por outro valor.' }),
-      grupoId, grupo, erro,
-    ]));
-    var salvar = h('button', { type: 'button', class: 'b-pri', id: 'edit-salvar', texto: 'Salvar alterações' });
-    salvar.addEventListener('click', function () {
-      var form = {};
-      Object.keys(campos).forEach(function (k) { form[k] = campos[k].get(); });
-      var alt = L.alteracoes(L.camposVisiveis(S.defs.campos, v), S.defs.ident, v, form);
-      if (!Object.keys(alt).length) { toast('Nada foi alterado.'); S.editando = false; renderDetalhe(); return; }
-      salvar.disabled = true; salvar.textContent = 'Salvando…';
-      api('editar', { id: v.id, alteracoes: alt }).then(function (r) {
-        salvar.disabled = false; salvar.textContent = 'Salvar alterações';
-        if (!r.ok) {
-          if (r.erro === 'codigo') { fecharTopo(); mostrarConfig(r.msg); return; }
-          erro.textContent = r.msg || 'Não consegui salvar.'; erro.hidden = false; erro.scrollIntoView({ block: 'nearest' }); return;
-        }
-        guardarVisitas(r.visitas || []);
-        S.editando = false;
-        renderTudo(); renderDetalhe(); alterou();
-        toast('Salvo. O vendedor é avisado no celular. O BI atualiza em até 10 min.');
-      });
-    });
-    raiz.appendChild(h('div', { class: 'rodape-folha' }, [h('div', { class: 'linha-botoes', style: 'margin-top:0' }, [
-      h('button', { type: 'button', class: 'b-sec', texto: 'Cancelar', onclick: function () { S.editando = false; renderDetalhe(); } }), salvar])]));
-    raiz.scrollTop = 0;
-  }
-
-  /* ---------------- menu e lixeira ---------------- */
-
-  function abrirMenu() {
-    var itens = h('div', { class: 'menu-lista' }, [
-      h('button', { type: 'button', onclick: function () { abrirLancar({ substitui: true }); } }, ['Lançar visita', h('small', { texto: 'Digitar uma visita em nome de um vendedor, com o PDF do projeto' })]),
-      h('button', { type: 'button', onclick: function () { abrirLixeira(true); } }, ['Lixeira', h('small', { texto: S.lixeiraN ? S.lixeiraN + ' visita(s) excluída(s) — dá para restaurar' : 'Nenhuma visita excluída' })]),
-      h('button', { type: 'button', onclick: function () { fecharTopo(); mostrarConfig('', true); } }, ['Configurações', h('small', { texto: 'Servidor, código, seu nome e endereço do BI' })]),
-      h('button', { type: 'button', onclick: function () { fecharTopo(); atualizarAgora(); } }, ['Atualizar agora']),
-    ]);
-    abrirCamada(h('div', {}, [
-      h('div', { class: 'folha-topo' }, [h('h2', { texto: 'Menu' }), h('button', { type: 'button', class: 'icone', style: 'color:var(--txt)', 'aria-label': 'Fechar', texto: '✕', onclick: fecharTopo })]),
-      h('div', { class: 'folha-corpo' }, [h('div', { class: 'bloco' }, [itens])]),
-    ]));
-  }
-
-  function abrirLixeira(substitui) {
-    var lista = h('div', { class: 'bloco', id: 'lixeira-lista' }, [h('div', { class: 'carregando', texto: 'Carregando…' })]);
-    abrirCamada(h('div', {}, [
-      h('div', { class: 'folha-topo' }, [h('h2', { texto: 'Lixeira' }), h('button', { type: 'button', class: 'icone', style: 'color:var(--txt)', 'aria-label': 'Fechar', texto: '✕', onclick: fecharTopo })]),
-      h('div', { class: 'folha-corpo' }, [h('p', { class: 'nota', texto: 'Visitas excluídas ficam guardadas na aba "Visitas_excluídas" da planilha. Restaurar devolve a visita à lista e aos relatórios (próxima rodada do Processador).' }), lista]),
-    ]), { cheia: true, substitui: !!substitui });
-    api('lixeira').then(function (r) {
-      limpar(lista);
-      if (!r.ok) { lista.appendChild(h('div', { class: 'vazio', texto: r.msg || 'Não consegui abrir a lixeira.' })); return; }
-      if (!r.itens.length) { lista.appendChild(h('div', { class: 'vazio', texto: 'A lixeira está vazia.' })); return; }
-      r.itens.forEach(function (it) {
-        var b = h('button', { type: 'button', class: 'b-sec', texto: 'Restaurar', disabled: S.offline });
-        b.addEventListener('click', function () {
-          b.disabled = true;
-          restaurar([it.id]).then(function (ok) { if (ok) { var linha = b.parentNode; if (linha && linha.parentNode) linha.parentNode.removeChild(linha); } else b.disabled = false; });
-        });
-        lista.appendChild(h('div', { class: 'item-lixeira' }, [
-          h('div', { class: 't' }, [nomeCurto(it), h('small', { texto: [it.vendedor, L.quandoCurto(it.quando), 'excluída em ' + L.quandoCurto(it.excluida_em), 'era ' + it.status_antes].filter(Boolean).join(' · ') })]), b]));
-      });
-    });
-  }
-  function nomeCurto(it) { return it.cliente || it.fazenda || '(sem identificação)'; }
-
-  /* ---------------- abas ---------------- */
-
-  function irParaAba(aba) {
-    mostrarTela(aba);
-    if (aba === 'negocios') {
-      if (!S.negocios.length || S.negociosVelhos) carregarNegocios(!!S.negocios.length); else renderNegocios();
-    }
-    if (aba === 'bi') renderBi();
-    renderLote(); renderLoteNeg();
-  }
-
-  function atualizarAgora() {
-    if (S.aba === 'negocios') carregarNegocios(false);
-    else carregar(false);
-  }
-
-  function urlDoBi() { return (S.cfg && S.cfg.b) || (S.dados && S.dados.bi_url) || ''; }
-
-  function renderBi() {
-    var el = limpar($('tela-bi')), url = urlDoBi();
-    el.appendChild(h('h2', { texto: 'Painel de gestão (BI)' }));
-    if (L.urlHttps(url)) {
-      el.appendChild(h('p', { texto: 'Funil, projetos, vendedores, ações e qualidade dos dados. O BI abre em outra aba do navegador e pede o código do BI, que é diferente do código deste app.' }));
-      el.appendChild(h('a', { class: 'botao-link', href: url, target: '_blank', rel: 'noopener noreferrer', texto: 'Abrir o BI' }));
-    } else {
-      el.appendChild(h('p', { texto: 'O endereço do BI ainda não foi informado. O administrador pode gravá-lo no servidor (propriedade BI_URL do script) para valer para todos, ou você pode digitá-lo em ⋮ → Configurações.' }));
-    }
-  }
-
-  /* ---------------- negócios ---------------- */
-
-  function carregarNegocios(silencioso) {
-    if (S.carregandoNeg || !S.cfg) return Promise.resolve();
-    S.carregandoNeg = true;
-    $('btn-atualizar').disabled = true;
-    if (!silencioso) limpar($('neg-lista')).appendChild(h('div', { class: 'carregando', texto: 'Carregando negócios…' }));
-    return api('negocios').then(function (r) {
-      S.carregandoNeg = false;
-      $('btn-atualizar').disabled = false;
-      if (!r.ok) {
-        if (r.erro === 'codigo' || r.erro === 'sem_codigo') { mostrarConfig(r.msg); return; }
-        if (!S.negocios.length) limpar($('neg-lista')).appendChild(h('div', { class: 'vazio', texto: r.msg || 'Não consegui carregar os negócios.' }));
-        else toast(r.msg || 'Não consegui atualizar os negócios.', true);
-        return;
-      }
-      S.negocios = r.negocios || [];
-      S.negInfo = { total: r.total || 0, truncado: !!r.truncado, etapas: r.etapas || [] };
-      S.negociosVelhos = false;
-      var existentes = {};
-      S.negocios.forEach(function (x) { existentes[x.id] = true; });
-      Object.keys(S.selNeg).forEach(function (i) { if (!existentes[i]) delete S.selNeg[i]; });
-      renderNegocios();
-      renderLoteNeg();
-    });
-  }
-
-  function renderLoteNeg() {
-    var ids = Object.keys(S.selNeg), barra = $('barra-neg');
-    barra.hidden = !ids.length || !$('tela-config').hidden || S.aba !== 'negocios';
-    $('neg-lote-texto').textContent = ids.length === 1 ? '1 negócio selecionado' : ids.length + ' negócios selecionados';
-    $('neg-lote-trocar').disabled = S.offline || S.ocupado;
-  }
-
-  function renderNegociosFiltros() {
-    var sv = $('neg-vendedor'), se = $('neg-etapa');
-    var donos = {};
-    S.negocios.forEach(function (n) { if (n.vendedor) donos[n.vendedor] = true; });
-    var lista = Object.keys(donos).sort(function (a, b) { return a.localeCompare(b); });
-    limpar(sv); sv.appendChild(h('option', { value: '', texto: 'Dono: todos' }));
-    lista.forEach(function (n) { sv.appendChild(h('option', { value: n, texto: n })); });
-    sv.value = lista.indexOf(S.negFiltro.vendedor) >= 0 ? S.negFiltro.vendedor : '';
-    S.negFiltro.vendedor = sv.value;
-    limpar(se); se.appendChild(h('option', { value: '', texto: 'Etapa: todas' }));
-    L.ordenarEtapas(S.negInfo.etapas, S.defs.etapas).forEach(function (e) { se.appendChild(h('option', { value: e, texto: L.rotuloEtapa(S.defs.campos, e) })); });
-    if (S.negocios.some(function (n) { return !n.etapa; })) se.appendChild(h('option', { value: '__sem__', texto: 'Sem etapa' }));
-    se.value = Array.prototype.some.call(se.options, function (o) { return o.value === S.negFiltro.etapa; }) ? S.negFiltro.etapa : '';
-    S.negFiltro.etapa = se.value;
-  }
-
-  function renderNegocios() {
-    renderNegociosFiltros();
-    var vis = L.filtrarNegocios(S.negocios, S.negFiltro), el = limpar($('neg-lista')), res = limpar($('neg-resumo'));
-    res.appendChild(h('span', { texto: (vis.length === 1 ? '1 negócio' : vis.length + ' negócios') + (S.negInfo.truncado ? ' (os ' + S.negocios.length + ' mais recentes de ' + S.negInfo.total + ')' : '') }));
-    if (vis.length > 1 && !S.offline) {
-      var todos = vis.every(function (x) { return S.selNeg[x.id]; });
-      res.appendChild(document.createTextNode(' · '));
-      res.appendChild(h('button', {
-        type: 'button', class: 'b-sec', id: 'neg-sel-todos', style: 'min-height:32px;padding:0 10px;font-size:.8rem',
-        texto: todos ? 'Limpar seleção' : 'Selecionar todos',
-        onclick: function () { vis.forEach(function (x) { if (todos) delete S.selNeg[x.id]; else S.selNeg[x.id] = true; }); renderNegocios(); renderLoteNeg(); },
-      }));
-    }
-    if (!vis.length) { el.appendChild(h('div', { class: 'vazio', texto: S.negocios.length ? 'Nenhum negócio com esses filtros.' : 'Nenhum negócio ainda.' })); return; }
-    vis.slice(0, S.negLimite).forEach(function (n) { el.appendChild(cartaoNegocio(n)); });
-    if (vis.length > S.negLimite) {
-      el.appendChild(h('button', { type: 'button', class: 'b-sec mais', texto: 'Mostrar mais (' + (vis.length - S.negLimite) + ' restantes)', onclick: function () { S.negLimite += 100; renderNegocios(); } }));
-    }
-  }
-
-  function cartaoNegocio(n) {
-    var sub = [n.cliente ? n.fazenda : '', n.municipio].filter(Boolean).join(' · ');
-    var meta = [h('span', { class: 'selo neutro', texto: L.rotuloEtapa(S.defs.campos, n.etapa) })];
-    if (n.vendedor) meta.push(h('span', { texto: n.vendedor }));
-    if (n.no_celular === false) meta.push(h('span', { class: 'selo aviso', texto: 'fora do celular' }));
-    if (n.probabilidade) meta.push(h('span', { 'aria-label': 'Probabilidade ' + n.probabilidade + ' de 5', texto: L.estrelas(n.probabilidade) }));
-    if (n.ultima) meta.push(h('span', { texto: 'visita ' + L.quandoCurto(n.ultima) }));
-    var valor = L.textoValorProjeto({ valor_total: n.valor_total, rs_ha: n.rs_ha, area_ha: n.area_ha });
-    var prox = n.proxima_acao ? h('div', { class: 'v-prox' }, [h('b', { texto: 'Próxima ação: ' }), n.proxima_acao + (n.proxima_acao_data ? ' (' + L.dataBR(n.proxima_acao_data) + ')' : '')]) : null;
-    var corpo = h('div', { class: 'v-corpo', role: 'button', tabindex: '0', 'aria-label': 'Abrir negócio ' + (n.cliente || n.fazenda || n.id) }, [
-      h('div', { class: 'v-nome', texto: n.cliente || n.fazenda || '(sem identificação)' }),
-      sub ? h('div', { class: 'v-sub', texto: sub }) : null,
-      h('div', { class: 'v-meta' }, meta),
-      valor ? h('div', { class: 'v-valor', texto: valor }) : null, prox,
-    ]);
-    var abrir = function () { abrirNegocio(n.id); };
-    corpo.addEventListener('click', abrir);
-    corpo.addEventListener('keydown', function (ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); abrir(); } });
-    var cx = h('input', { type: 'checkbox', checked: !!S.selNeg[n.id], 'aria-label': 'Selecionar ' + (n.cliente || n.fazenda || n.id), disabled: S.offline });
-    var c = h('article', { class: 'neg' + (S.selNeg[n.id] ? ' marcada' : ''), 'data-id': n.id }, [h('div', { class: 'v-topo' }, [h('label', { class: 'v-sel' }, [cx]), corpo])]);
-    cx.addEventListener('change', function () {
-      if (cx.checked) S.selNeg[n.id] = true; else delete S.selNeg[n.id];
-      c.classList.toggle('marcada', cx.checked); renderLoteNeg();
-      var b = $('neg-sel-todos');
-      if (b) { var vv = L.filtrarNegocios(S.negocios, S.negFiltro); b.textContent = vv.every(function (x) { return S.selNeg[x.id]; }) ? 'Limpar seleção' : 'Selecionar todos'; }
-    });
-    return c;
-  }
-
-  /* ---------------- ficha do negócio ---------------- */
-
-  /** Da visita aberta para o negócio dela. A ficha por baixo (se houver) é do mesmo negócio: basta fechar a visita. */
-  function verNegocioDaVisita(id) {
-    if (S.fichaId) { fecharTopo(); return; }
-    abrirNegocio(id, true);
-  }
-
-  function abrirNegocio(id, substitui) {
-    if (!id) return;
-    S.fichaId = id; S.ficha = null;
-    abrirCamada(h('div', { id: 'ficha' }, []), { cheia: true, substitui: !!substitui, aoFechar: function () { S.fichaId = null; S.ficha = null; } });
-    recarregarFicha();
-  }
-
-  function recarregarFicha() {
-    var raiz = $('ficha');
-    if (!raiz || !S.fichaId) return Promise.resolve();
-    var id = S.fichaId;
-    if (!S.ficha) { limpar(raiz); raiz.appendChild(h('div', { class: 'carregando', texto: 'Carregando o negócio…' })); }
-    return api('negocio', { id: id }).then(function (r) {
-      if (S.fichaId !== id || !$('ficha')) return;
-      if (!r.ok) {
-        if (r.erro === 'codigo') { mostrarConfig(r.msg); return; }
-        if (S.ficha) { toast(r.msg || 'Não consegui atualizar a ficha.', true); return; }
-        limpar($('ficha')).appendChild(h('div', { class: 'vazio', texto: r.msg || 'Não consegui abrir o negócio.' }));
-        $('ficha').appendChild(h('div', { class: 'rodape-folha' }, [h('button', { type: 'button', class: 'b-sec', texto: 'Fechar', onclick: fecharTopo })]));
-        return;
-      }
-      S.ficha = r;
-      guardarVisitas(r.visitas || []);
-      renderFicha();
-    });
-  }
+  const ORDEM_FICHA = ['etapa', 'substatus', 'captacao', 'previsao_contato', 'data_visita_prevista', 'responsavel', 'tipo_sistema', 'segmentacao', 'data_entrega_prevista', 'probabilidade',
+    'previsao_compra', 'valor_apresentado', 'valor_fechado', 'concorrente', 'concorrente_nome', 'concorrente_valor', 'pagamento_tipo', 'pagamento_detalhe', 'motivo', 'origem', 'est_pivos', 'est_hectares'];
+  const CONVERSA_FICHA = ['assunto', 'requisitos', 'energia_eletrica', 'implantacao', 'participantes', 'observacoes'];
 
   function renderFicha() {
-    var raiz = $('ficha'), r = S.ficha;
-    if (!raiz || !r) return;
-    var n = r.negocio, off = S.offline || S.ocupado, c = n.campos || {};
-    limpar(raiz);
-    raiz.appendChild(h('div', { class: 'folha-topo' }, [h('h2', { texto: n.cliente || n.fazenda || '(sem identificação)' }), h('button', { type: 'button', class: 'icone', style: 'color:var(--txt)', 'aria-label': 'Fechar', texto: '✕', onclick: fecharTopo })]));
-    var corpo = h('div', { class: 'folha-corpo' }, []);
-    var env = S.ajustesEnviados[n.id];
-    if (env && Date.now() - env < 20 * 60000) corpo.appendChild(h('div', { class: 'aviso-bloco', texto: 'Você enviou uma alteração às ' + horaDe(env) + '. Ela aparece aqui quando o Processador rodar (até 10 min).' }));
-    if (n.importado) corpo.appendChild(h('div', { class: 'aviso-bloco', texto: 'Negócio importado do 3C. Dá para editá-lo por "Editar negócio"; a próxima atualização pelo 3C não sobrescreve o que foi alterado depois da última importação.' }));
-    else if (!n.consolidado) corpo.appendChild(h('div', { class: 'aviso-bloco', texto: 'Este negócio ainda não entrou nos relatórios: só tem visita pendente. Libere a visita para ele ser consolidado.' }));
-    var tel = L.telefoneLink(n.telefone);
-    corpo.appendChild(h('div', { class: 'bloco' }, [
-      h('h3', { texto: 'Negócio' }), par('Cliente', n.cliente), par('Fazenda', n.fazenda), par('Município', n.municipio),
-      par('Telefone', tel ? h('a', { href: tel, texto: n.telefone }) : n.telefone),
-      par('Dono (carteira)', (n.dono || n.vendedor) ? (n.dono || n.vendedor) + (n.no_celular === true ? ' · no celular' : n.no_celular === false ? ' · fora do celular' : '') : ''),
-      par('Etapa', c.etapa ? L.rotuloEtapa(S.defs.campos, c.etapa) : ''), par('Visitas', n.n_visitas ? String(n.n_visitas) : ''),
-      par('Primeira / última', [L.quandoCurto(n.primeira), L.quandoCurto(n.ultima)].filter(Boolean).join(' → ')), par('Código', n.id),
-      n.gps ? par('Local', link('Ver no mapa' + (n.gps.prec ? ' (±' + Math.round(n.gps.prec) + ' m)' : ''), L.mapaUrl(n.gps))) : null,
-    ]));
-    var bp = blocoProjeto(n.projeto);
-    if (bp) corpo.appendChild(bp);
-    var areaN = n.projeto && L.ehNum(n.projeto.area_ha) ? Number(n.projeto.area_ha) : null;
-    var linhas = S.defs.campos.map(function (d) { return par(d.rotulo, L.textoCampoHa(d, c[d.key], areaN)); }).filter(Boolean);
-    if (linhas.length) corpo.appendChild(h('div', { class: 'bloco' }, [h('h3', { texto: 'Situação atual do negócio' })].concat(linhas)));
+    const raiz = $('#view-ficha');
+    const n = negocioPorId(S.fichaId);
+    const voltar = h('div', { class: 'barra-voltar' }, h('button', { class: 'btn pequeno', type: 'button', id: 'btn-ficha-voltar', onclick: () => { if (S.fichaDe === 'etapa' && S.etapaTela !== undefined) mostrarTela('etapa'); else mostrarTela(S.fichaDe === 'funil' ? 'funil' : 'lista'); } }, '← Voltar'));
+    if (!n) { raiz.replaceChildren(voltar, h('div', { class: 'vazio' }, 'Negócio não encontrado neste aparelho.')); return; }
+    const c = n.campos || {};
+    const area = L.areaDoNegocio(n);
+    const mapa = L.mapaLink(n.gps);
+    const datas = n.srv ? [n.primeira, n.ultima] : [n.regs.length ? n.regs[0].criadoEm : '', n.regs.length ? n.regs[n.regs.length - 1].criadoEm : ''];
+    const nVis = n.srv ? n.nVisitas : n.regs.length;
+    const situacao = ORDEM_FICHA.map((k) => { const d = L.campoPorChave(k); return linhaFicha(d.rotulo, L.textoCampo(d, k === 'etapa' ? L.etapaDe(n) : c[k], area)); }).filter(Boolean);
+    const conversa = CONVERSA_FICHA.map((k) => { const d = L.campoPorChave(k); return linhaFicha(d.rotulo, L.textoCampo(d, c[k])); }).filter(Boolean);
+    const aviso = n.srv && n.regs.some((r) => !srvVisitasPorId()[r.id]) ? 'Há visita sua ainda não refletida pelo escritório; os campos já mostram o que você registrou.' : '';
+    const acoes = acoesDoNegocio(n);
+    const temEntrega = L.itensEntrega(n).length > 0 || L.etapaDe(n) === 'Apresentação';
 
-    var itens = (r.visitas || []).map(function (v) {
-      var botao = h('button', { type: 'button', class: 'item-visita' }, [
-        h('div', { class: 't' }, [h('span', { class: 'selo ' + v.status, texto: v.status }), h('span', { texto: L.quandoCurto(v.quando) }), h('span', { texto: v.vendedor }),
-          v.lancamento && v.lancamento !== 'Campo' ? h('span', { class: 'selo neutro', texto: v.lancamento }) : null]),
-        v.ajuste ? h('div', { class: 'd', texto: 'Alterou: ' + (Object.keys(v.campos || {}).map(function (k) { var d = S.defs.campos.filter(function (x) { return x.key === k; })[0]; return d ? d.rotulo : k; }).join(', ') || 'identificação') })
-          : v.atualizacao_3c ? h('div', { class: 'd', texto: 'Atualização vinda da planilha do 3C' })
-          : v.campos && v.campos.assunto ? h('div', { class: 'd', texto: v.campos.assunto }) : (v.pdf_nome ? h('div', { class: 'd', texto: 'PDF: ' + v.pdf_nome }) : null),
-      ]);
-      botao.addEventListener('click', function () { abrirDetalhe(v.id); });
-      return botao;
-    });
-    corpo.appendChild(h('div', { class: 'bloco largo' }, [h('h3', { texto: 'Visitas' + (r.mais_visitas ? ' (as ' + r.visitas.length + ' mais recentes)' : '') })].concat(itens.length ? itens : [h('div', { class: 'nota', texto: 'Nenhuma visita.' })])));
-    if (r.historico && r.historico.length) {
-      corpo.appendChild(h('div', { class: 'bloco largo' }, [h('h3', { texto: 'Histórico' })].concat(r.historico.map(function (x) {
-        return h('div', { class: 'hist-item' }, [h('small', { texto: [x.quando, x.tipo, x.vendedor].filter(Boolean).join(' · ') }), x.texto]);
-      }))));
+    montar(raiz, voltar,
+      h('div', { class: 'card' }, h('h2', null, 'Negócio'),
+        h('div', { class: 'ficha-nome', id: 'ficha-nome' }, L.rotuloNegocio(n)),
+        n.telefone ? h('div', { class: 'ficha-tel' }, h('a', { href: 'tel:' + String(n.telefone).replace(/[^\d+]/g, ''), id: 'ficha-tel' }, '📞 ' + n.telefone)) : null,
+        h('div', { class: 'ajuda' }, nVis + ' visita' + (nVis === 1 ? '' : 's') + (datas[0] ? ' · primeira ' + L.fmtDataBR(datas[0]) : '') + (datas[1] ? ' · última ' + L.fmtDataBR(datas[1]) : '')),
+        !n.srv ? h('div', { class: 'ajuda' }, 'Criado neste aparelho — aguardando o escritório liberar.') : null,
+        aviso ? h('div', { class: 'ajuda' }, aviso) : null,
+        h('div', { class: 'ficha-acoes', id: 'ficha-acoes' },
+          acoes.map((a) => h('button', { class: 'btn' + (a.atualizar ? ' primario' : ''), type: 'button', 'data-destino': a.destino, id: a.atualizar ? 'btn-atualizar-negocio' : null, onclick: () => iniciarVisita(n.id, a.destino) }, a.texto)),
+          mapa ? h('a', { class: 'btn', id: 'btn-mapa', href: mapa, target: '_blank', rel: 'noopener' }, '📍 Abrir no mapa') : null)),
+      cardAvisos(L.avisosDoNegocio(avisosPend(), n), { id: 'ficha-avisos', titulo: 'Alterações do escritório neste negócio', comNegocio: false }),
+      temEntrega ? cardEntrega(n, 'Arquivos recebidos de Projetos') : null,
+      cardProjeto(n.projeto),
+      c.proxima_acao || c.proxima_acao_data ? h('div', { class: 'card', id: 'ficha-acao' }, h('h2', null, 'Próxima ação'),
+        h('div', null, c.proxima_acao || '—'), c.proxima_acao_data ? h('div', { class: 'ajuda' }, 'Para ' + L.fmtDataBR(c.proxima_acao_data) + ' ', tagData(c.proxima_acao_data)) : null) : null,
+      situacao.length ? h('div', { class: 'card', id: 'ficha-situacao' }, h('h2', null, 'Situação'), situacao) : null,
+      conversa.length ? h('div', { class: 'card', id: 'ficha-conversa' }, h('h2', null, 'Última conversa'), conversa) : null,
+      n.naoLiberadas.length ? h('div', { class: 'card', id: 'ficha-nao-liberadas' }, h('h2', null, 'Suas visitas ainda não liberadas'),
+        n.naoLiberadas.map((r) => { const st = L.statusVisita(r, srvVisitasPorId()[r.id]); return h('div', { class: 'lin' }, h('span', { class: 'k' }, new Date(r.criadoEm).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' })), h('span', { class: 'v' }, h('span', { class: 'estado ' + st.tom }, st.texto))); })) : null,
+      n.historico.length ? h('div', { class: 'card', id: 'ficha-historico' }, h('h2', null, 'Histórico no escritório'),
+        n.historico.map((x) => h('div', { class: 'hist' }, h('div', { class: 'hist-cab' }, h('strong', null, x.tipo), ' · ' + x.quando + (x.vendedor ? ' · ' + x.vendedor : '')), h('div', { class: 'hist-texto' }, x.texto)))) : null);
+  }
+
+  /* ---------- tela: formulário da etapa (novo negócio, avançar, atualizar, reativar, arquivar…) ---------- */
+  function iniciarVisita(id, destino) {
+    const mudou = !!S.draft.negocioSel && (S.draft.negocioSel !== id || S.draft.destino !== destino);
+    if (mudou && draftTemConteudo() && !confirm('Há uma visita em andamento. Descartar e começar esta?')) return;
+    if (!S.draft.negocioSel || mudou) {
+      liberarUrls();
+      S.draft = novoDraft();
+      S.draft.negocioSel = id;
+      S.draft.destino = destino;
+      const n = id === 'NOVO' ? null : negocioPorId(id);
+      if (n && n.telefone) { S.draft.texto.telefone = n.telefone; S.draft.telefoneInicial = n.telefone; }
+      agendarRascunho();
     }
-    raiz.appendChild(corpo);
-    raiz.appendChild(h('div', { class: 'rodape-folha' }, [
-      h('div', { class: 'linha-botoes', style: 'margin-top:4px' }, [
-        h('button', { type: 'button', class: 'b-pri', texto: 'Lançar visita', disabled: off, onclick: function () { abrirLancar({ negocio: n.id, vendedor: n.dono || n.vendedor }); } }),
-        h('button', { type: 'button', class: 'b-sec', texto: 'Anexar PDF do projeto', disabled: off, onclick: function () { abrirLancar({ negocio: n.id, vendedor: n.dono || n.vendedor, pdf: true }); } }),
-      ]),
-      h('div', { class: 'linha-botoes', style: 'margin-top:0' }, [
-        h('button', { type: 'button', class: 'b-sec', texto: 'Editar negócio', disabled: off || !n.consolidado, onclick: function () { abrirEditarNegocio(n); } }),
-        h('button', { type: 'button', class: 'b-sec', texto: 'Passar para outro vendedor', disabled: off || !n.consolidado, onclick: function () { abrirTrocarVendedor([n.id]); } }),
-      ]),
-    ]));
+    if (['funil', 'etapa', 'lista', 'ficha'].indexOf(S.tela) >= 0) S.visitaDe = S.tela;
+    mostrarTela('visita');
+    iniciarGPS();
+  }
+  async function sairDaVisita() {
+    if (S.rec) await pararGravacao();
+    pararGPS();
+    const de = S.visitaDe;
+    if (de === 'ficha' && S.draft.negocioSel && S.draft.negocioSel !== 'NOVO' && negocioPorId(S.draft.negocioSel)) { S.fichaId = S.draft.negocioSel; mostrarTela('ficha'); }
+    else if (de === 'etapa' && S.etapaTela !== undefined) mostrarTela('etapa');
+    else if (de === 'lista') mostrarTela('lista');
+    else mostrarTela('funil');
+  }
+  async function descartarVisita() {
+    if (draftTemConteudo() && !confirm('Descartar o que já foi preenchido nesta visita?')) return;
+    if (S.rec) await pararGravacao();
+    liberarUrls(); pararGPS();
+    S.draft = novoDraft();
+    agendarRascunho();
+    mostrarTela('funil');
+  }
+  function definirPresenca(v) {
+    S.draft.presenca = v;
+    agendarRascunho();
+    renderVisita();
+    if (v === 'distancia') pararGPS(); else iniciarGPS();
   }
 
-  function horaDe(ms) { var d = new Date(ms); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); }
-
-  /** Aviso com um botão "Entendi" (usado para o resultado de ações com ressalvas). */
-  function informar(titulo, linhas, substitui) {
-    var corpo = h('div', { class: 'folha-corpo' }, [
-      h('div', { class: 'bloco' }, [h('h3', { texto: titulo })].concat(linhas.map(function (l) { return h('p', { texto: l, style: 'margin:6px 0 0;color:var(--txt);font-size:.95rem' }); }))),
-      h('div', { class: 'linha-botoes', style: 'margin-top:0' }, [h('button', { type: 'button', class: 'b-pri', texto: 'Entendi', onclick: function () { fecharTopo(); } })]),
-    ]);
-    abrirCamada(corpo, { alta: true, substitui: !!substitui });
+  function cardTopoVisita() {
+    return h('div', { class: 'barra-voltar' },
+      h('button', { class: 'btn pequeno', type: 'button', id: 'btn-voltar', onclick: sairDaVisita }, '← Voltar'),
+      h('button', { class: 'link', type: 'button', id: 'btn-descartar', onclick: descartarVisita }, 'Descartar visita'));
+  }
+  /** Onde o registro foi feito: na propriedade (GPS ou coordenada digitada) ou à distância (sem ponto). */
+  function cardLocal() {
+    const pres = S.draft.presenca || 'local';
+    const chips = h('div', { class: 'chips' }, [['local', 'Na propriedade (GPS ou coordenada)'], ['distancia', 'À distância (sem ponto)']].map(([v, t]) =>
+      h('button', { type: 'button', id: 'pres-' + v, class: 'chip' + (pres === v ? ' sel' : ''), onclick: () => definirPresenca(v) }, t)));
+    return h('div', { class: 'card', id: 'card-local' }, h('h2', null, 'Local do registro'), chips,
+      pres === 'local' ? h('div', { id: 'gps-corpo' }) : h('p', { class: 'ajuda' }, 'Sem ponto: a localização do negócio não muda.'));
+  }
+  function cardTituloVisita(n, novo, dest) {
+    const atual = novo ? '' : L.etapaDe(n);
+    const filhos = [h('h2', { id: 'visita-titulo' }, L.rotuloAcao(atual, dest, novo))];
+    if (!novo && n) filhos.push(h('div', { class: 'ident-fixa', id: 'ident-fixa' }, L.rotuloNegocio(n)));
+    if (!novo && atual && atual !== dest) filhos.push(h('div', { class: 'ajuda' }, atual + ' → ' + dest));
+    if (dest === 'Projetos') filhos.push(h('p', { class: 'ajuda' }, 'A engenharia recebe o pedido assim que o escritório processar este registro. Quando o projeto ficar pronto, os arquivos chegam aqui no aparelho.'));
+    return h('div', { class: 'card', 'data-etapa': dest }, filhos);
+  }
+  function cardIdent(n, novo) {
+    const defs = L.CAMPOS.filter((c) => c.grupo === 'ident');
+    if (novo) return h('div', { class: 'card', id: 'card-ident' }, h('h2', null, 'Identificação'),
+      h('p', { class: 'ajuda' }, 'Digite o nome do cliente e da fazenda. O município pode ser digitado ou falado; se gravar, o escritório completa a identificação.'),
+      defs.map((d) => renderCampo(d, {})));
+    return h('div', { class: 'card', id: 'card-ident' }, h('p', { class: 'ajuda' }, 'Cliente, fazenda e município só o escritório altera. O telefone você pode corrigir.'), renderCampo(L.campoPorChave('telefone'), {}));
   }
 
-  /* ---------------- editar o negócio inteiro ---------------- */
+  function renderVisita() {
+    const raiz = $('#view-visita');
+    if (!S.draft.negocioSel || !S.draft.destino) { raiz.replaceChildren(h('div', { class: 'vazio' }, 'Escolha uma etapa no Funil.')); return; }
+    const dest = S.draft.destino, f = L.formDaEtapa(dest);
+    const novo = S.draft.negocioSel === 'NOVO';
+    const n = novo ? null : negocioPorId(S.draft.negocioSel);
+    if (!novo && !n) { raiz.replaceChildren(cardTopoVisita(), h('div', { class: 'vazio' }, 'Negócio não encontrado neste aparelho.')); return; }
+    const ef = valoresEfetivos(), atual = atualParaTela();
+    const entrando = novo || L.etapaDe(n) !== dest;
+    const anexos = f.anexos ? blocoAnexos() : null;
+    if (anexos && f.anexosObrig && entrando) anexos.querySelector('h2').append(' ', h('span', { class: 'obrig' }, 'obrigatório'));
+    montar(raiz,
+      cardTopoVisita(),
+      cardTituloVisita(n, novo, dest),
+      f.gps ? cardLocal() : null,
+      cardIdent(n, novo),
+      h('div', { class: 'card', id: 'card-campos' }, h('h2', null, dest), L.camposDoForm(dest, ef).map((c) => renderCampo(c.def, atual))),
+      f.entregaveis && n ? cardEntrega(n, 'Arquivos recebidos de Projetos') : null,
+      anexos,
+      f.proposta ? blocoProposta(f.proposta === true) : null);
+    renderGps();
+  }
 
-  var GRUPOS_NEGOCIO = [
-    ['Funil', ['etapa', 'motivo', 'probabilidade', 'previsao_compra', 'valor_apresentado', 'valor_fechado', 'captacao', 'origem']],
-    ['Próximos passos', ['proxima_acao', 'proxima_acao_data', 'previsao_contato', 'data_visita_prevista', 'responsavel']],
-    ['Concorrência e pagamento', ['concorrente', 'concorrente_nome', 'concorrente_valor', 'pagamento_tipo', 'pagamento_detalhe']],
-    ['Projeto', ['tipo_sistema', 'segmentacao', 'data_entrega_prevista', 'requisitos', 'energia_eletrica', 'implantacao', 'participantes']],
-  ];
+  /* ---------- salvar ---------- */
+  function mostrarErros(erros) {
+    modal([h('h3', null, 'Falta preencher'), h('ul', { class: 'erros' }, erros.map((e) => h('li', null, e))),
+      h('button', { class: 'btn primario', type: 'button', id: 'btn-erros-ok', onclick: fecharModal }, 'Entendi')]);
+  }
 
-  /** Edição total do negócio: vale como um lançamento do escritório (liberado na hora); só o que mudou é enviado. */
-  function abrirEditarNegocio(n) {
-    if (S.offline) { toast('Sem conexão: não dá para editar agora.', true); return; }
-    var registroId = novoRegistroId();
-    var area = n.projeto && L.ehNum(n.projeto.area_ha) ? Number(n.projeto.area_ha) : null;
-    var fi = {}, fc = {};
-    var grupoIdent = h('div', { class: 'form-grupo' }, [h('h3', { style: 'margin:12px 0 0;font-size:.78rem;text-transform:uppercase;letter-spacing:.6px;color:var(--txt2)', texto: 'Identificação' })]);
-    S.defs.ident.forEach(function (d) {
-      var f = campoForm({ key: d.key, tipo: 'texto', rotulo: d.rotulo }, String(n[d.key] || ''));
-      fi[d.key] = f; grupoIdent.appendChild(f.el);
-    });
-    // Situação em Projetos e "o que foi tratado na visita" não são editáveis aqui; os campos antigos (estimativas) só aparecem se já têm valor.
-    var defs = L.camposVisiveis(S.defs.campos, n).filter(function (d) { return !d.leitura && d.key !== 'assunto'; }).map(function (d) { return d.key === 'etapa' ? Object.assign({}, d, { obrigatorio: true }) : d; });
-    defs.forEach(function (d) { fc[d.key] = campoForm(d, L.valorInicial(d, n), { area: area }); });
-    ligarMotivo(fc.etapa, fc.motivo);
-    var iniEtapa = (n.campos || {}).etapa || '';
-    var notaProjetos = h('p', { class: 'nota', hidden: true, texto: 'Passar o negócio para "Projetos" cria um pedido ao setor de Projetos (situação "Aguardando Projetos").' });
-    if (fc.etapa && fc.etapa.entrada) {
-      var mostraNota = function () { notaProjetos.hidden = !(fc.etapa.entrada.value === 'Projetos' && iniEtapa !== 'Projetos'); };
-      fc.etapa.entrada.addEventListener('change', mostraNota);
-    }
-    var usados = {};
-    var grupos = [grupoIdent];
-    GRUPOS_NEGOCIO.forEach(function (g) {
-      var caixa = h('div', { class: 'form-grupo' }, [h('h3', { style: 'margin:12px 0 0;font-size:.78rem;text-transform:uppercase;letter-spacing:.6px;color:var(--txt2)', texto: g[0] })]);
-      g[1].forEach(function (k) {
-        if (!fc[k]) return;
-        caixa.appendChild(fc[k].el); usados[k] = true;
-        if (k === 'etapa') {
-          caixa.appendChild(notaProjetos);
-          var sub = (n.campos || {}).substatus;
-          if (sub) caixa.appendChild(h('p', { class: 'nota', texto: 'Situação em Projetos: ' + sub + ' (definida pelo funil, não se edita aqui).' }));
-        }
+  async function salvar() {
+    if (S.rec) await pararGravacao();
+    const dest = S.draft.destino;
+    if (!S.draft.negocioSel || !dest) return;
+    const f = L.formDaEtapa(dest);
+    const ef = valoresEfetivos();
+    const novo = S.draft.negocioSel === 'NOVO';
+    const conhecido = novo ? null : negocioPorId(S.draft.negocioSel);
+    if (!novo && !conhecido) { toast('Negócio não encontrado neste aparelho.', 'erro'); return; }
+    const entrando = novo || L.etapaDe(conhecido) !== dest;
+    const erros = L.validarRegistro({ negocioSel: S.draft.negocioSel, etapa: dest, entrando, texto: S.draft.texto, valores: ef, audios: S.draft.audios, anexos: S.draft.anexos });
+    Object.keys(S.draft.digitado).forEach((k) => { const t = S.draft.digitado[k]; if (String(t).trim() && L.parseValor(t) === null) erros.push('Valor inválido em ' + L.campoPorChave(k).rotulo + '.'); });
+    const comPonto = f.gps && S.draft.presenca !== 'distancia';
+    if (comPonto && (S.draft.coordManual || '').trim() && !coordManual()) erros.push('Não entendi a coordenada digitada. Use: latitude, longitude (ex.: -21.512345, -52.345678).');
+    if (erros.length) { mostrarErros(erros); return; }
+    if (!S.vendedor) { pedirVendedor(); return; }
+    if (comPonto && coordManual() && !L.coordNoBrasil(coordManual()) && !confirm('A coordenada digitada fica fora do Brasil. Salvar mesmo assim?')) return;
+    const btn = $('#btn-salvar');
+    btn.disabled = true;
+    try {
+      const agora = new Date();
+      const vendedor = S.vendedor;
+      const negocioId = novo ? L.gerarCodigoProvisorio(agora) : S.draft.negocioSel;
+      const tel = L.limparTelefone(S.draft.texto.telefone);
+      const ident = novo
+        ? { cliente: S.draft.texto.cliente.trim(), fazenda: S.draft.texto.fazenda.trim(), municipio: S.draft.texto.municipio.trim(), telefone: tel }
+        : { cliente: conhecido.cliente, fazenda: conhecido.fazenda, municipio: conhecido.municipio, telefone: tel && tel !== (S.draft.telefoneInicial || '') ? tel : '' };
+      const defsForm = L.camposDoForm(dest, ef).map((c) => c.def);
+      const defsAudio = defsForm.filter((d) => d.tipo === 'voz').concat(novo ? [L.campoPorChave('municipio')] : []);
+      const id = L.gerarId();
+      const arquivos = [];
+      const audiosMeta = {};
+      const porVoz = {};
+      defsAudio.forEach((def) => {
+        const a = S.draft.audios[def.key];
+        if (!a) return;
+        const nome = (def.grupo === 'ident' ? 'ident_' : '') + def.key + '.' + L.extPorMime(a.mime);
+        arquivos.push({ chave: id + '/' + nome, registroId: id, nome, mime: a.mime, blob: a.blob, bytes: a.blob.size });
+        audiosMeta[def.key] = { arquivo: nome, dur: Math.round(a.dur * 10) / 10, mime: a.mime };
+        if (def.grupo === 'ident') porVoz[def.key] = true;
       });
-      grupos.push(caixa);
-    });
-    var outros = h('div', { class: 'form-grupo' }, [h('h3', { style: 'margin:12px 0 0;font-size:.78rem;text-transform:uppercase;letter-spacing:.6px;color:var(--txt2)', texto: 'Outros' })]);
-    var temOutros = false;
-    defs.forEach(function (d) { if (!usados[d.key]) { outros.appendChild(fc[d.key].el); temOutros = true; } });
-    if (temOutros) grupos.push(outros);
-
-    var erro = h('div', { class: 'erro-form', hidden: true });
-    var salvar = h('button', { type: 'button', class: 'b-pri', texto: 'Salvar alterações' });
-    salvar.addEventListener('click', function () {
-      var formI = {}, formC = {};
-      Object.keys(fi).forEach(function (k) { formI[k] = fi[k].get(); });
-      Object.keys(fc).forEach(function (k) { formC[k] = fc[k].get(); });
-      var alt = L.alteracoesNegocio(defs, S.defs.ident, Object.assign({}, n, { campos: n.campos || {} }), Object.assign({}, formI, formC));
-      var falha = L.erroEdicaoNegocio(alt, n, defs, S.defs.motivos_por_etapa);
-      if (falha) { erro.textContent = falha; erro.hidden = false; erro.scrollIntoView({ block: 'nearest' }); return; }
-      if (!Object.keys(alt.ident).length && !Object.keys(alt.campos).length) { toast('Nada foi alterado.'); fecharTopo(); return; }
-      erro.hidden = true;
-      salvar.disabled = true; salvar.textContent = 'Enviando…';
-      api('ajustar_negocio', { negocio: n.id, ident: alt.ident, campos: alt.campos, registro_id: registroId }, 90000).then(function (r) {
-        salvar.disabled = false; salvar.textContent = 'Salvar alterações';
-        if (!r.ok) {
-          if (r.erro === 'codigo') { fecharTopo(); mostrarConfig(r.msg); return; }
-          erro.textContent = (r.msg || 'Não consegui salvar.') + (r.erro === 'rede' ? ' Pode tentar de novo: a mesma alteração não duplica.' : ''); erro.hidden = false; erro.scrollIntoView({ block: 'nearest' }); return;
-        }
-        if (!r.alterados && !r.repetido) { toast(r.msg || 'Nada mudou: os valores já eram esses.'); fecharTopo(); return; }
-        S.ajustesEnviados[n.id] = Date.now();
-        fecharTopo();
-        toast('Alteração enviada.' + (r.pedido_projetos ? ' A etapa Projetos criou o pedido ao setor de Projetos.' : '') + ' O vendedor é avisado; ela aparece aqui e no BI em até 10 min.');
-        alterou();
-      });
-    });
-    var corpo = h('div', { class: 'folha-corpo' }, [
-      h('p', { class: 'nota', texto: 'Só o que você mudar é enviado, como um lançamento do escritório (entra liberado). O vendedor dono é avisado. Para apagar um valor, deixe o campo em branco; a identificação e a etapa não podem ficar em branco.' }),
-    ].concat(grupos, [erro]));
-    ['input', 'change'].forEach(function (ev) { corpo.addEventListener(ev, function () { erro.hidden = true; }, true); });
-    abrirCamada(h('div', {}, [
-      h('div', { class: 'folha-topo' }, [h('h2', { texto: 'Editar · ' + (n.cliente || n.fazenda || '(sem identificação)') }), h('button', { type: 'button', class: 'icone', style: 'color:var(--txt)', 'aria-label': 'Fechar', texto: '✕', onclick: fecharTopo })]),
-      corpo,
-      h('div', { class: 'rodape-folha' }, [h('div', { class: 'linha-botoes', style: 'margin-top:0' }, [h('button', { type: 'button', class: 'b-sec', texto: 'Cancelar', onclick: fecharTopo }), salvar])]),
-    ]), { cheia: true, alta: true });
-  }
-
-  /* ---------------- passar o negócio para outro vendedor (um ou vários) ---------------- */
-
-  function negocioPorId(id) {
-    var x = S.negocios.filter(function (q) { return q.id === id; })[0];
-    if (x) return x;
-    return S.ficha && S.ficha.negocio && S.ficha.negocio.id === id ? S.ficha.negocio : null;
-  }
-
-  function abrirTrocarVendedor(ids) {
-    if (S.offline) { toast('Sem conexão: não dá para trocar agora.', true); return; }
-    if (!ids.length) return;
-    var unico = ids.length === 1, info = unico ? negocioPorId(ids[0]) : null;
-    var donoAtual = unico && info ? (info.dono || info.vendedor || '') : '';
-    var destinos = L.destinosTroca(S.dados && S.dados.equipe, donoAtual);
-    var contagem = {};
-    ids.forEach(function (i) { var x = negocioPorId(i); var d = x ? (x.dono || x.vendedor || '(sem dono)') : '(não carregado)'; contagem[d] = (contagem[d] || 0) + 1; });
-    var resumo = unico
-      ? [info ? (info.cliente || info.fazenda || info.id) : ids[0], 'Hoje com: ' + (donoAtual || '—')]
-      : [ids.length + ' negócios selecionados', 'Hoje com: ' + Object.keys(contagem).sort().map(function (d) { return d + ' (' + contagem[d] + ')'; }).join(', ')];
-    var sel = h('select', { id: 'tv-vendedor' }, [h('option', { value: '', texto: '— escolha o novo vendedor —' })].concat(destinos.map(function (e) { return h('option', { value: e.nome, texto: e.nome + (e.acesso ? '' : ' (sem código de acesso ainda)') }); })));
-    var cel = h('input', { type: 'checkbox', id: 'tv-celular', checked: true });
-    var erro = h('div', { class: 'erro-form', hidden: true });
-    var ok = h('button', { type: 'button', class: 'b-pri', texto: 'Passar o negócio', disabled: true });
-    if (!unico) ok.textContent = 'Passar os ' + ids.length + ' negócios';
-    sel.addEventListener('change', function () { ok.disabled = !sel.value; erro.hidden = true; });
-    ok.addEventListener('click', function () {
-      var para = sel.value;
-      if (!para) return;
-      ok.disabled = true; ok.textContent = 'Passando…'; erro.hidden = true;
-      var total = null, falha = null;
-      var cadeia = Promise.resolve();
-      L.dividir(ids, MAX_LOTE).forEach(function (lote) {
-        cadeia = cadeia.then(function () {
-          if (falha) return;
-          var pedido = { negocios: lote, para: para };
-          if (!cel.checked) pedido.celular = false;
-          return api('trocar_vendedor', pedido, 90000).then(function (r) { if (!r.ok) falha = r; else total = L.somarTroca(total, r); });
-        });
-      });
-      cadeia.then(function () {
-        ok.disabled = false; ok.textContent = unico ? 'Passar o negócio' : 'Passar os ' + ids.length + ' negócios';
-        if (falha && falha.erro === 'codigo') { fecharTopo(); mostrarConfig(falha.msg); return; }
-        if (falha && !total) { erro.textContent = (falha.msg || 'Não consegui trocar.') + (falha.erro === 'rede' ? ' Pode tentar de novo.' : ''); erro.hidden = false; return; }
-        var feitos = total ? total.trocados : [];
-        feitos.forEach(function (i) { delete S.selNeg[i]; });
-        S.negociosVelhos = true;
-        var res = L.resumoTroca(total || { trocados: [] }, para);
-        if (falha) { res.tom = 'aviso'; res.linhas.push('O restante não foi enviado: ' + (falha.msg || 'falha ao falar com o servidor') + '. Tente de novo.'); }
-        if (res.tom === 'ok' && !falha) { fecharTopo(); toast(res.titulo + ' O celular dele recebe em até 15 min.'); }
-        else informar(res.titulo, res.linhas, true);
-        if (S.fichaId) recarregarFicha();
-        renderNegocios(); renderLoteNeg();
-        carregarNegocios(true);
-      });
-    });
-    var corpo = h('div', { class: 'folha-corpo' }, [
-      h('div', { class: 'bloco largo' }, [h('h3', { texto: resumo[0] }), h('div', { class: 'nota', texto: resumo[1] })]),
-      h('div', { class: 'bloco largo' }, [
-        h('label', { class: 'campo' }, [h('span', {}, ['Novo vendedor ', h('span', { class: 'obrig', texto: '*' })]), sel]),
-        h('label', { class: 'multi', style: 'display:flex;gap:8px;align-items:center;margin-top:12px' }, [cel, 'Enviar ao celular do novo vendedor']),
-        h('p', { class: 'nota', texto: 'O negócio sai do celular do dono atual e entra no do novo em até 10 min (o celular busca a cada 5 min). Os dois são avisados no app. As visitas antigas continuam no nome de quem as fez.' }),
-      ]),
-      erro,
-    ]);
-    abrirCamada(h('div', {}, [
-      h('div', { class: 'folha-topo' }, [h('h2', { texto: 'Passar para outro vendedor' }), h('button', { type: 'button', class: 'icone', style: 'color:var(--txt)', 'aria-label': 'Fechar', texto: '✕', onclick: fecharTopo })]),
-      corpo,
-      h('div', { class: 'rodape-folha' }, [h('div', { class: 'linha-botoes', style: 'margin-top:0' }, [h('button', { type: 'button', class: 'b-sec', texto: 'Cancelar', onclick: fecharTopo }), ok])]),
-    ]), { cheia: true, alta: true });
-  }
-
-  /* ---------------- lançar visita (e/ou anexar o PDF do projeto) ---------------- */
-
-  var GRUPOS_LANCAR = [
-    ['A visita', ['assunto', 'etapa', 'motivo', 'probabilidade', 'previsao_compra', 'valor_apresentado', 'valor_fechado', 'proxima_acao', 'proxima_acao_data']],
-    ['Concorrência e pagamento', ['concorrente', 'concorrente_nome', 'concorrente_valor', 'pagamento_tipo', 'pagamento_detalhe']],
-  ];
-
-  function lerBase64(arquivo) {
-    return new Promise(function (resolve, reject) {
-      var fr = new FileReader();
-      fr.onload = function () { var t = String(fr.result || ''); var i = t.indexOf(','); resolve(i >= 0 ? t.slice(i + 1) : ''); };
-      fr.onerror = function () { reject(new Error('Não consegui ler o arquivo.')); };
-      fr.readAsDataURL(arquivo);
-    });
-  }
-
-  function novoRegistroId() {
-    try { if (window.crypto && crypto.randomUUID) return crypto.randomUUID(); } catch (e) { /* sem uuid */ }
-    return (Date.now().toString(16) + '-' + Math.random().toString(16).slice(2, 14) + '-' + Math.random().toString(16).slice(2, 10)).replace(/[^a-z0-9-]/g, '0');
-  }
-
-  /** opts: { negocio (id fixo), vendedor (sugerido), pdf (true = abre pedindo o PDF), substitui } */
-  function abrirLancar(opts) {
-    opts = opts || {};
-    if (S.offline) { toast('Sem conexão: não dá para lançar agora.', true); return; }
-    var registroId = novoRegistroId();
-    var st = { negocio: opts.negocio || 'NOVO', pdf: null, lendo: false };
-    var vendedores = (S.dados && S.dados.vendedores) || [];
-    var fixo = !!opts.negocio;
-    var info = fixo ? (S.negocios.filter(function (x) { return x.id === opts.negocio; })[0] || (S.ficha && S.ficha.negocio && S.ficha.negocio.id === opts.negocio ? S.ficha.negocio : null)) : null;
-
-    var selVend = h('select', { id: 'lc-vendedor' }, [h('option', { value: '', texto: '— escolha o vendedor —' })].concat(vendedores.map(function (n) { return h('option', { value: n, texto: n }); })));
-    selVend.value = vendedores.indexOf(opts.vendedor) >= 0 ? opts.vendedor : '';
-    var inData = h('input', { type: 'date', id: 'lc-data', value: L.hojeISO(), max: L.hojeISO() });
-    var inHora = h('input', { type: 'time', id: 'lc-hora' });
-    var inCli = h('input', { type: 'text', id: 'lc-cliente', maxlength: '120', autocomplete: 'off' });
-    var inFaz = h('input', { type: 'text', id: 'lc-fazenda', maxlength: '120', autocomplete: 'off' });
-    var inMun = h('input', { type: 'text', id: 'lc-municipio', maxlength: '120', autocomplete: 'off' });
-    var inTel = h('input', { type: 'text', id: 'lc-telefone', maxlength: '40', inputmode: 'tel', autocomplete: 'off', value: info ? info.telefone || '' : '' });
-    var erro = h('div', { class: 'erro-form', id: 'lc-erro', hidden: true });
-
-    // --- negócio: fixo (vindo da ficha) ou escolhido numa lista com busca ---
-    var blocoNeg = h('div', { class: 'bloco largo' }, [h('h3', { texto: 'Negócio' })]);
-    var blocoIdent = h('div', { class: 'bloco largo' }, []);
-    var selNeg = null;
-    function atualizarIdent() {
-      var novo = st.negocio === 'NOVO';
-      limpar(blocoIdent);
-      blocoIdent.appendChild(h('h3', { texto: novo ? 'Cliente novo' : 'Contato' }));
-      if (novo) {
-        blocoIdent.appendChild(h('label', { class: 'campo' }, [h('span', {}, ['Cliente ', h('span', { class: 'obrig', texto: '*' })]), inCli]));
-        blocoIdent.appendChild(h('label', { class: 'campo' }, ['Fazenda', inFaz]));
-        blocoIdent.appendChild(h('label', { class: 'campo' }, ['Município', inMun]));
+      let pdfMeta = null;
+      if (S.draft.pdf) {
+        arquivos.push({ chave: id + '/projeto.pdf', registroId: id, nome: 'projeto.pdf', mime: 'application/pdf', blob: S.draft.pdf.blob, bytes: S.draft.pdf.size });
+        pdfMeta = { arquivo: 'projeto.pdf', nomeOriginal: S.draft.pdf.name, bytes: S.draft.pdf.size };
       }
-      blocoIdent.appendChild(h('label', { class: 'campo' }, [novo ? 'Telefone (opcional)' : 'Telefone (só altere para corrigir)', inTel]));
-    }
-    function nomeNeg(n) { return n ? [n.cliente, n.fazenda].filter(Boolean).join(' — ') || n.id : opts.negocio; }
-    if (fixo) {
-      blocoNeg.appendChild(h('div', { class: 'par' }, [h('span', { class: 'k', texto: 'Lançar em' }), h('span', { class: 'v', texto: nomeNeg(info) })]));
-    } else {
-      var busca = h('input', { type: 'search', placeholder: 'Buscar negócio existente…', autocomplete: 'off', 'aria-label': 'Buscar negócio' });
-      selNeg = h('select', { id: 'lc-negocio' }, []);
-      var preencher = function () {
-        var atual = selNeg.value || st.negocio || 'NOVO';
-        limpar(selNeg);
-        selNeg.appendChild(h('option', { value: 'NOVO', texto: '➕ Novo negócio (cliente novo)' }));
-        L.filtrarNegocios(S.negocios, { busca: busca.value }).slice(0, 200).forEach(function (n) { selNeg.appendChild(h('option', { value: n.id, texto: n.rotulo || nomeNeg(n) })); });
-        selNeg.value = Array.prototype.some.call(selNeg.options, function (o) { return o.value === atual; }) ? atual : 'NOVO';
-        mudou();
-      };
-      var mudou = function () {
-        var antes = st.negocio;
-        st.negocio = selNeg.value || 'NOVO';
-        if (antes !== st.negocio) {
-          var n = S.negocios.filter(function (x) { return x.id === st.negocio; })[0];
-          inTel.value = n ? n.telefone || '' : '';
-          if (n && !selVend.value && vendedores.indexOf(n.vendedor) >= 0) selVend.value = n.vendedor;
-          atualizarIdent();
-          Object.keys(fs).forEach(function (k) { if (fs[k].refresh) fs[k].refresh(); });
-        }
-      };
-      selNeg.addEventListener('change', mudou);
-      var tb = null;
-      busca.addEventListener('input', function () { clearTimeout(tb); tb = setTimeout(preencher, 150); });
-      blocoNeg.appendChild(busca); blocoNeg.appendChild(selNeg);
-      if (!S.negocios.length) carregarNegocios(true).then(preencher);
-      preencher();
-    }
-    atualizarIdent();
-
-    // --- campos da visita (só o que for tocado vai; o resto o negócio mantém) ---
-    var defs = S.defs.campos.filter(function (d) { return !d.legado && !d.leitura; });
-    var fs = {};
-    var areaAtual = function () {
-      var x = negocioPorId(st.negocio) || info;
-      if (!x) return null;
-      var a = x.area_ha !== undefined ? x.area_ha : (x.projeto ? x.projeto.area_ha : null);
-      return L.ehNum(a) ? Number(a) : null;
-    };
-    defs.forEach(function (d) {
-      var dd = d.key === 'assunto' ? Object.assign({}, d, { rotulo: d.rotulo + ' *' }) : d;
-      fs[d.key] = campoForm(dd, d.tipo === 'multi' ? [] : '', { area: areaAtual });
-    });
-    ligarMotivo(fs.etapa, fs.motivo);
-    var usados = {};
-    var grupos = GRUPOS_LANCAR.map(function (g) {
-      var caixa = h('div', { class: 'form-grupo' }, [h('h3', { style: 'margin:12px 0 0;font-size:.78rem;text-transform:uppercase;letter-spacing:.6px;color:var(--txt2)', texto: g[0] })]);
-      g[1].forEach(function (k) { if (fs[k]) { caixa.appendChild(fs[k].el); usados[k] = true; } });
-      return caixa;
-    });
-    var outros = h('div', { class: 'form-grupo' }, [h('h3', { style: 'margin:12px 0 0;font-size:.78rem;text-transform:uppercase;letter-spacing:.6px;color:var(--txt2)', texto: 'Outros' })]);
-    defs.forEach(function (d) { if (!usados[d.key]) outros.appendChild(fs[d.key].el); });
-    grupos.push(outros);
-
-    // --- PDF ---
-    var inPdf = h('input', { type: 'file', id: 'lc-pdf', accept: 'application/pdf,.pdf' });
-    var escolhido = h('div', { class: 'pdf-escolhido', hidden: true });
-    inPdf.addEventListener('change', function () {
-      st.pdf = null; escolhido.hidden = true; erro.hidden = true;
-      var f = inPdf.files && inPdf.files[0];
-      if (!f) return;
-      if (f.size > 12 * 1024 * 1024) { erro.textContent = 'PDF grande demais (máximo 12 MB).'; erro.hidden = false; inPdf.value = ''; return; }
-      st.lendo = true;
-      lerBase64(f).then(function (b64) {
-        st.lendo = false;
-        if (b64.indexOf('JVBER') !== 0) { erro.textContent = 'O arquivo escolhido não é um PDF.'; erro.hidden = false; inPdf.value = ''; return; }
-        st.pdf = { nome: f.name, b64: b64 };
-        escolhido.textContent = 'PDF escolhido: ' + f.name + ' (' + L.fmtNum(f.size / 1024 / 1024, 1) + ' MB)';
-        escolhido.hidden = false;
-      }, function (e) { st.lendo = false; erro.textContent = e.message; erro.hidden = false; inPdf.value = ''; });
-    });
-    var blocoPdf = h('div', { class: 'bloco largo' }, [h('h3', { texto: 'PDF do projeto (valor, R$/ha, área e pivôs são lidos dele)' }), inPdf, escolhido,
-      h('p', { class: 'nota', texto: 'Use o nome padrão: Cliente - Fazenda - vNN - data. Sem PDF, escreva ao menos o que foi tratado na visita.' })]);
-
-    var salvar = h('button', { type: 'button', class: 'b-pri', id: 'lc-salvar', texto: 'Lançar visita' });
-    salvar.addEventListener('click', function () {
-      if (st.lendo) { erro.textContent = 'Aguarde o PDF terminar de carregar.'; erro.hidden = false; return; }
-      var form = { vendedor: selVend.value, negocio: st.negocio, data: inData.value, hora: inHora.value,
-        ident: { cliente: inCli.value, fazenda: inFaz.value, municipio: inMun.value, telefone: inTel.value }, campos: {}, pdf: st.pdf };
-      Object.keys(fs).forEach(function (k) { form.campos[k] = fs[k].get(); });
-      var falha = L.erroLancamento(form, S.defs.motivos_por_etapa, L.hojeISO(), S.defs.campos);
-      if (falha) { erro.textContent = falha; erro.hidden = false; erro.scrollIntoView({ block: 'nearest' }); return; }
-      erro.hidden = true;
-      salvar.disabled = true; salvar.textContent = st.pdf ? 'Enviando o PDF…' : 'Lançando…';
-      api('lancar', L.pedidoLancamento(form, registroId), 180000).then(function (r) {
-        salvar.disabled = false; salvar.textContent = 'Lançar visita';
-        if (!r.ok) {
-          if (r.erro === 'codigo') { fecharTopo(); mostrarConfig(r.msg); return; }
-          erro.textContent = (r.msg || 'Não consegui lançar.') + (r.erro === 'rede' ? ' Pode tentar de novo: o mesmo lançamento não duplica.' : ''); erro.hidden = false; erro.scrollIntoView({ block: 'nearest' }); return;
-        }
-        fecharTopo();
-        toast(r.repetido ? 'Este lançamento já tinha sido recebido.' : 'Lançado. Entra liberado no CRM em até 10 minutos.');
-        alterou(); carregar(true);
+      const anexosMeta = [];
+      S.draft.anexos.forEach((a, i) => {
+        const nome = L.nomeAnexoPacote(i, a.tipo, a.nomeOriginal, a.mime);
+        arquivos.push({ chave: id + '/' + nome, registroId: id, nome, mime: a.mime, blob: a.blob, bytes: a.blob.size });
+        anexosMeta.push({ arquivo: nome, tipo: a.tipo, nomeOriginal: a.nomeOriginal, bytes: a.blob.size, mime: a.mime });
       });
-    });
-
-    var corpo = h('div', { class: 'folha-corpo' }, [
-      h('div', { class: 'bloco largo' }, [h('h3', { texto: 'Quem e quando' }),
-        h('label', { class: 'campo' }, [h('span', {}, ['Em nome do vendedor ', h('span', { class: 'obrig', texto: '*' })]), selVend]),
-        h('label', { class: 'campo' }, [h('span', {}, ['Data da visita ', h('span', { class: 'obrig', texto: '*' })]), inData]),
-        h('label', { class: 'campo' }, ['Hora (opcional)', inHora])]),
-      blocoNeg, blocoIdent,
-    ].concat(grupos, [blocoPdf, erro]));
-    // o aviso de erro some assim que o usuário mexe em qualquer campo (fase de captura: não apaga o erro do PDF, que é posto depois)
-    ['input', 'change'].forEach(function (ev) { corpo.addEventListener(ev, function () { erro.hidden = true; }, true); });
-    abrirCamada(h('div', {}, [
-      h('div', { class: 'folha-topo' }, [h('h2', { texto: opts.pdf ? 'Anexar PDF do projeto' : 'Lançar visita' }), h('button', { type: 'button', class: 'icone', style: 'color:var(--txt)', 'aria-label': 'Fechar', texto: '✕', onclick: fecharTopo })]),
-      h('p', { class: 'nota', style: 'padding:6px 16px 0', texto: 'A visita nasce liberada, sem GPS, na data informada, e o vendedor é avisado no celular. Deixe em branco o que não mudou: o negócio mantém o valor atual.' }),
-      corpo,
-      h('div', { class: 'rodape-folha' }, [h('div', { class: 'linha-botoes', style: 'margin-top:4px' }, [h('button', { type: 'button', class: 'b-sec', texto: 'Cancelar', onclick: fecharTopo }), salvar])]),
-    ]), { cheia: true, alta: !opts.substitui, substitui: !!opts.substitui });
-    if (opts.pdf) setTimeout(function () { try { inPdf.focus(); } catch (e) { /* sem foco */ } }, 50);
-  }
-
-  /* ---------------- eventos e partida ---------------- */
-
-  function ligarEventos() {
-    $('btn-atualizar').addEventListener('click', atualizarAgora);
-    $('btn-menu').addEventListener('click', abrirMenu);
-    $('btn-lancar').addEventListener('click', function () { abrirLancar(); });
-    $('abas').addEventListener('click', function (ev) {
-      var b = ev.target && ev.target.closest ? ev.target.closest('button[data-aba]') : null;
-      if (b) irParaAba(b.getAttribute('data-aba'));
-    });
-    var tn = null;
-    $('neg-busca').addEventListener('input', function () { clearTimeout(tn); tn = setTimeout(function () { S.negFiltro.busca = $('neg-busca').value; S.negLimite = 100; renderNegocios(); }, 150); });
-    $('neg-vendedor').addEventListener('change', function () { S.negFiltro.vendedor = $('neg-vendedor').value; S.negLimite = 100; renderNegocios(); });
-    $('neg-etapa').addEventListener('change', function () { S.negFiltro.etapa = $('neg-etapa').value; S.negLimite = 100; renderNegocios(); });
-    var tb = null;
-    $('busca').addEventListener('input', function () { clearTimeout(tb); tb = setTimeout(function () { S.filtro.busca = $('busca').value; renderLista(); }, 150); });
-    $('filtro-vendedor').addEventListener('change', function () { S.filtro.vendedor = $('filtro-vendedor').value; renderLista(); });
-    var lote = function (status) {
-      return function () {
-        var ids = Object.keys(S.sel);
-        if (!ids.length) return;
-        confirmar(status === 'Liberada' ? 'Liberar visitas' : 'Rejeitar visitas', (status === 'Liberada' ? 'Liberar ' : 'Rejeitar ') + (ids.length === 1 ? '1 visita selecionada?' : ids.length + ' visitas selecionadas?'), status === 'Liberada' ? 'Liberar' : 'Rejeitar', false)
-          .then(function (ok) { if (ok) aplicarStatus(ids, status); });
+      // só vão os campos tocados que aparecem no formulário da etapa; digitado e áudio podem coexistir (o escritório usa o texto do áudio e, se falhar, o digitado)
+      const campos = {};
+      defsForm.forEach((def) => { if (temOwn(S.draft.valores, def.key)) campos[def.key] = S.draft.valores[def.key]; });
+      if (entrando) campos.etapa = dest; // dentro da mesma etapa a etapa não é tocada (a situação "Projeto Pronto" não volta a "Aguardando")
+      const gps = gpsDoRegistro();
+      const reg = {
+        esquema: 1, id, versaoApp: L.APP_VERSAO,
+        nomeRelatorio: L.nomeRelatorio({ vendedor, cliente: ident.cliente, fazenda: ident.fazenda, municipio: ident.municipio, data: agora }),
+        vendedor, criadoEm: agora.toISOString(), negocioId, prospectNovo: novo,
+        identificacao: { cliente: ident.cliente, fazenda: ident.fazenda, municipio: ident.municipio, telefone: ident.telefone, porVoz },
+        gps, campos, audios: audiosMeta, pdf: pdfMeta,
+        fluxo: { de: novo ? '' : L.etapaDe(conhecido), para: dest },
+        status: 'pendente', enviados: {}, tentativas: 0, ultimoErro: '', bytes: arquivos.reduce((s, a) => s + a.bytes, 0),
       };
-    };
-    $('lote-liberar').addEventListener('click', lote('Liberada'));
-    $('lote-rejeitar').addEventListener('click', lote('Rejeitada'));
-    $('lote-excluir').addEventListener('click', function () {
-      var ids = Object.keys(S.sel);
-      if (!ids.length) return;
-      confirmar('Excluir visitas', 'Excluir ' + (ids.length === 1 ? '1 visita' : ids.length + ' visitas') + '? Saem da lista e dos relatórios, ficam na lixeira e podem ser restauradas.', 'Excluir', true).then(function (ok) { if (ok) excluirVisitas(ids); });
-    });
-    $('lote-limpar').addEventListener('click', function () { S.sel = {}; renderLista(); renderLote(); });
-    $('neg-lote-trocar').addEventListener('click', function () { var ids = Object.keys(S.selNeg); if (ids.length) abrirTrocarVendedor(ids); });
-    $('neg-lote-limpar').addEventListener('click', function () { S.selNeg = {}; renderNegocios(); renderLoteNeg(); });
-    window.addEventListener('online', function () { if (S.cfg) { faixa(''); S.offline = false; carregar(true); if (S.aba === 'negocios') carregarNegocios(true); } });
-    window.addEventListener('offline', function () { if (S.cfg) { S.offline = true; faixa('Sem conexão. Alterações ficam indisponíveis até voltar a internet.', false); renderTudo(); } });
-    document.addEventListener('visibilitychange', function () { if (!document.hidden && S.cfg && Date.now() - S.ultimaCarga > 20000 && $('tela-config').hidden) carregar(true); });
-    setInterval(function () { if (!document.hidden && S.cfg && !S.ocupado && !S.editando && $('tela-config').hidden && navigator.onLine !== false) carregar(true); }, 60000);
-  }
-
-  function iniciar() {
-    var hashOriginal = location.hash || '';
-    var doHash = L.lerCfgDoHash(hashOriginal);
-    if (hashOriginal) { try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* sem histórico */ } }
-    if (doHash) gravarLS(CH_CFG, doHash);
-    S.cfg = lerLS(CH_CFG);
-    ligarEventos();
-    if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(function () { /* sem offline */ });
-    if (!S.cfg || !L.urlServidorValida(S.cfg.u) || !S.cfg.c) {
-      S.cfg = null;
-      mostrarConfig(/cfg=/.test(hashOriginal) && !doHash ? 'O link de configuração está incompleto ou inválido. Digite os dados abaixo.' : '');
-      return;
+      if (anexosMeta.length) reg.anexos = anexosMeta;
+      if (f.gps && S.draft.presenca === 'distancia') reg.presenca = 'distancia';
+      await DB.salvarRegistro(reg, arquivos);
+      S.registros.push(reg);
+      recomputar();
+      liberarUrls();
+      pararGPS();
+      S.draft = novoDraft();
+      await DB.put('rascunho', S.draft, 'atual');
+      toast(!f.gps ? 'Registro salvo ✓ — pendente de envio' : reg.presenca === 'distancia' ? 'Registro salvo (à distância, sem ponto) ✓ — pendente de envio' : gps ? 'Registro salvo ✓ — pendente de envio' : 'Registro salvo SEM ponto GPS — pendente de envio');
+      atualizarTopo();
+      if (!novo) { S.fichaId = negocioId; if (S.visitaDe !== 'ficha') S.fichaDe = S.visitaDe; mostrarTela('ficha'); } else { S.etapaTela = 'Prospecção'; mostrarTela('etapa'); }
+      enviarPendentes();
+    } catch (e) {
+      toast('Não consegui salvar: ' + (e && e.message ? e.message : e), 'erro');
+    } finally {
+      btn.disabled = false;
     }
-    if (!L.nomeOperador(S.cfg.o)) { mostrarConfig('Esta versão registra quem altera cada coisa. Informe o seu nome para continuar (o código e o endereço já estão salvos).'); return; }
-    var cache = lerLS(CH_FEED);
-    if (cache && cache.dados) { aplicarDados(cache.dados, true); S.idsVistos = S.visitas.map(function (v) { return v.id; }); }
-    mostrarTela('feed');
-    carregar(false);
   }
 
+  /* ---------- envio (só quando houver sinal; reenvio seguro; primeiro os arquivos, o registro fecha o pacote) ---------- */
+  function blobParaB64(blob) {
+    return new Promise((res, rej) => {
+      const r = new FileReader();
+      r.onload = () => res(String(r.result).split(',')[1] || '');
+      r.onerror = () => rej(r.error);
+      r.readAsDataURL(blob);
+    });
+  }
+  async function postar(obj) {
+    if (!S.endpoint) throw new Error('Endereço do recebedor não configurado (aba Config).');
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 90000);
+    try {
+      const resp = await fetch(S.endpoint, { method: 'POST', body: JSON.stringify(Object.assign({}, obj, { token: S.token, vendedor: S.vendedor })), signal: ctrl.signal, redirect: 'follow' });
+      const txt = await resp.text();
+      let j;
+      try { j = JSON.parse(txt); } catch (e) { throw new Error('Resposta inesperada do recebedor.'); }
+      if (!j.ok) { const err = new Error(j.erro || 'Recusado pelo recebedor.'); err.dados = j; err.servidor = true; throw err; }
+      return j;
+    } finally { clearTimeout(t); }
+  }
+  const metaParaEnvio = (r) => ({ esquema: r.esquema, id: r.id, versaoApp: r.versaoApp, nomeRelatorio: r.nomeRelatorio, vendedor: r.vendedor, criadoEm: r.criadoEm,
+    negocioId: r.negocioId, prospectNovo: r.prospectNovo, identificacao: r.identificacao, gps: r.gps, presenca: r.presenca, campos: r.campos, audios: r.audios, pdf: r.pdf, anexos: r.anexos, fluxo: r.fluxo,
+    origem: r.origem, lancadoPor: r.lancadoPor, dataVisita: r.dataVisita, dataVisitaSemHora: r.dataVisitaSemHora });
+
+  async function enviarRegistro(reg) {
+    const arqs = await DB.arquivosDoRegistro(reg.id);
+    for (let tentativa = 0; tentativa < 2; tentativa++) {
+      for (const a of arqs) {
+        if (reg.enviados[a.nome]) continue;
+        await postar({ acao: 'arquivo', registro_id: reg.id, pasta: reg.nomeRelatorio, nome: a.nome, mime: a.mime, b64: await blobParaB64(a.blob) });
+        reg.enviados[a.nome] = true;
+        await DB.put('registros', reg);
+      }
+      try {
+        await postar({ acao: 'registro', registro_id: reg.id, pasta: reg.nomeRelatorio, registro: metaParaEnvio(reg), arquivos: arqs.map((a) => a.nome) });
+        return;
+      } catch (e) {
+        if (e.dados && Array.isArray(e.dados.faltando) && e.dados.faltando.length && tentativa === 0) { e.dados.faltando.forEach((n) => { delete reg.enviados[n]; }); continue; }
+        throw e;
+      }
+    }
+  }
+
+  /** Atualiza o que mostra o estado do envio (topo, Histórico e a lista "não liberadas" da ficha aberta). */
+  function refrescarEnvio() {
+    atualizarTopo(); renderHistorico();
+    if (S.tela === 'ficha') renderFicha();
+  }
+
+  async function enviarPendentes(manual) {
+    if (S.enviando) return;
+    const fila = S.registros.filter((r) => r.status !== 'enviado').sort((a, b) => Date.parse(a.criadoEm) - Date.parse(b.criadoEm));
+    if (!fila.length) { if (manual) toast('Nada pendente.'); return; }
+    if (!S.endpoint) { if (manual) toast('Configure o endereço do recebedor na aba Config.', 'erro'); return; }
+    S.enviando = true;
+    let ok = 0, falhas = 0;
+    for (const reg of fila) {
+      reg.status = 'enviando';
+      refrescarEnvio();
+      try {
+        await enviarRegistro(reg);
+        reg.status = 'enviado'; reg.enviadoEm = new Date().toISOString(); reg.ultimoErro = ''; ok++;
+      } catch (e) {
+        reg.status = 'pendente'; reg.tentativas = (reg.tentativas || 0) + 1; reg.ultimoErro = String((e && e.message) || e); falhas++;
+        await DB.put('registros', reg);
+        if (!e.servidor) break; // sem rede: para e tenta de novo depois
+        continue;
+      }
+      await DB.put('registros', reg);
+    }
+    S.enviando = false;
+    refrescarEnvio();
+    if (ok) toast(ok + ' registro(s) enviado(s) ✓');
+    else if (falhas && manual) toast('Não enviou: ' + (fila[0].ultimoErro || 'sem conexão'), 'erro');
+  }
+
+  /* ---------- carteira: o aparelho sempre se atualiza com o escritório ---------- */
+  const SYNC_INTERVALO_MS = 5 * 60000;
+  function textoSync() {
+    if (S.sync.rodando) return 'Atualizando com o escritório…';
+    const m = S.srv.meta;
+    const q = m && m.quando ? 'Atualizado em ' + new Date(m.quando).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }) : 'Ainda não atualizado com o escritório';
+    return q + (S.sync.erro ? ' · sem conexão com o escritório: ' + S.sync.erro : S.sync.aviso ? ' · ' + S.sync.aviso : '');
+  }
+  function renderSyncInfo() {
+    ['sync-info', 'cfg-sync-info'].forEach((id) => { const el = document.getElementById(id); if (el) el.textContent = textoSync(); });
+  }
+
+  async function sincronizar(manual) {
+    if (S.sync.rodando) return;
+    if (!S.endpoint || !S.token || !S.vendedor) { if (manual) toast('Informe o endereço, o seu nome e o código de acesso em Config.', 'erro'); return; }
+    if (!navigator.onLine) { if (manual) toast('Sem sinal. Mostrando o que está salvo no aparelho.', 'erro'); return; }
+    S.sync.rodando = true; S.sync.erro = ''; renderSyncInfo();
+    let atualizou = false;
+    try {
+      const j = await postar({ acao: 'carteira' });
+      if (Array.isArray(j.avisos)) { S.avisos = j.avisos; DB.put('meta', j.avisos, 'avisos').catch(() => {}); }
+      if (j.carteira && L.mesmoVendedor(j.carteira.vendedor, S.vendedor)) {
+        const negocios = j.carteira.negocios || [], visitas = j.carteira.visitas || [];
+        const meta = { quando: new Date().toISOString(), geradoEm: j.carteira.gerado_em || '', versaoProc: j.carteira.versao_proc || '', vendedor: S.vendedor };
+        await DB.salvarCarteira(negocios, visitas, meta);
+        S.srv = { negocios, visitas, meta };
+        S.sync.aviso = '';
+        atualizou = true;
+        await limparArquivosLiberados();
+        await limparEntregasObsoletas();
+        if (manual) toast('Carteira atualizada ✓ (' + negocios.length + ' negócio' + (negocios.length === 1 ? '' : 's') + ')');
+      } else {
+        S.sync.aviso = j.aviso || 'Nada novo do escritório.';
+        if (manual) toast(S.sync.aviso);
+      }
+    } catch (e) {
+      S.sync.erro = String((e && e.message) || e);
+      if (manual) toast('Não atualizou: ' + S.sync.erro, 'erro');
+    } finally {
+      S.sync.rodando = false; S.sync.ultimaTentativa = Date.now();
+      recomputar(); renderTudo();
+    }
+    if (atualizou) baixarPendentes(); // arquivos de Projetos dos negócios que o vendedor vai apresentar: baixam sozinhos
+  }
+  const sincronizarSePassou = () => { if (Date.now() - S.sync.ultimaTentativa > SYNC_INTERVALO_MS) sincronizar(); };
+
+  /** Áudio/PDF/anexos já Liberados (texto de volta, arquivos copiados no escritório) saem do aparelho; o registro e o texto ficam. */
+  async function limparArquivosLiberados() {
+    const mapa = srvVisitasPorId();
+    let n = 0;
+    for (const r of S.registros) {
+      if (!L.podeLimparArquivos(r, mapa[r.id])) continue;
+      try { await DB.limparArquivos(r.id); r.limpo = true; r.limpoEm = new Date().toISOString(); await DB.put('registros', r); n++; } catch (e) { /* tenta na próxima */ }
+    }
+    return n;
+  }
+
+  /* ---------- tela: Histórico (visitas feitas neste aparelho + as que o escritório tem em seu nome) ---------- */
+  let urlsHist = [];
+  function itensHistorico() {
+    const mapa = srvVisitasPorId();
+    const ids = {};
+    S.registros.forEach((r) => { ids[r.id] = true; });
+    const locais = S.registros.map((r) => ({ r, sv: mapa[r.id], ms: Date.parse(r.criadoEm) || 0 }));
+    const soSrv = S.srv.visitas.filter((v) => !ids[v.id]).map((v) => ({ r: null, sv: v, ms: L.parseQuando(v.quando) }));
+    return locais.concat(soSrv).sort((a, b) => b.ms - a.ms);
+  }
+  function tituloVisitaSrv(sv) {
+    const n = negocioPorId(sv.negocio) || negocioPorId(sv.negocio_app);
+    return n ? L.rotuloNegocio(n) : L.rotuloNegocio({ cliente: sv.cliente, fazenda: sv.fazenda, municipio: sv.municipio });
+  }
+  function detalheVisita(it) {
+    const r = it.r, sv = it.sv;
+    const id = r ? r.id : sv.id;
+    const campos = Object.assign({}, r ? r.campos : {}, sv ? sv.campos : {}); // o texto do escritório vale
+    const n = negocioPorId(r ? r.negocioId : (sv.negocio || sv.negocio_app));
+    const area = L.areaDoNegocio(n);
+    const linhas = [];
+    const ident = sv ? { cliente: sv.cliente, fazenda: sv.fazenda, municipio: sv.municipio } : (r ? r.identificacao : {}) || {};
+    if (r && r.prospectNovo) ['cliente', 'fazenda', 'municipio'].forEach((k) => linhas.push(linhaFicha(L.campoPorChave(k).rotulo, ident[k])));
+    L.CAMPOS.filter((c) => c.grupo !== 'ident' && c.tipo !== 'arquivo').forEach((d) => linhas.push(linhaFicha(d.rotulo, L.textoCampo(d, campos[d.key], area))));
+    if (r && Array.isArray(r.anexos) && r.anexos.length) linhas.push(linhaFicha('Anexos', r.anexos.map((a) => a.nomeOriginal).join(', ')));
+    const caixaAudio = h('div', { class: 'aud', id: 'aud-' + id });
+    if (r && r.limpo) caixaAudio.append(h('div', { class: 'ajuda' }, 'Áudios, PDF e anexos já foram guardados no escritório e saíram do aparelho para liberar espaço; os textos continuam aqui.'));
+    else if (r && Object.keys(r.audios || {}).length) {
+      DB.arquivosDoRegistro(r.id).then((arqs) => {
+        arqs.filter((a) => /^audio/.test(a.mime || '')).forEach((a) => {
+          const chave = a.nome.replace(/^ident_/, '').replace(/\.[^.]+$/, '');
+          const d = L.campoPorChave(chave);
+          const u = URL.createObjectURL(a.blob); urlsHist.push(u);
+          caixaAudio.append(h('div', { class: 'ajuda' }, '🎤 ' + (d ? d.rotulo : chave)), h('audio', { controls: true, src: u, preload: 'metadata' }));
+        });
+      }).catch(() => {});
+    }
+    return h('div', { class: 'detalhe' }, linhas.filter(Boolean), caixaAudio,
+      r && !L.podeExcluirRegistro(r) ? h('div', { class: 'ajuda', id: 'aviso-sem-excluir' }, 'Esta visita já foi enviada ao escritório; só o escritório pode excluí-la.') : null);
+  }
+  function cardHist(it) {
+    const r = it.r, sv = it.sv;
+    const id = r ? r.id : sv.id;
+    const st = L.statusVisita(r, sv);
+    const aberto = S.histAberto === id;
+    const acoes = [h('button', { class: 'btn pequeno', type: 'button', 'data-acao': 'detalhe', onclick: () => { S.histAberto = aberto ? '' : id; renderHistorico(); } }, aberto ? 'Fechar' : 'Ver detalhes')];
+    if (r) {
+      if (r.status !== 'enviado') acoes.push(h('button', { class: 'btn pequeno primario', type: 'button', onclick: () => enviarPendentes(true) }, 'Enviar agora'));
+      // só se exclui o que o escritório ainda não recebeu
+      if (L.podeExcluirRegistro(r)) {
+        acoes.push(h('button', {
+          class: 'btn pequeno perigo', type: 'button', 'data-acao': 'excluir',
+          onclick: async () => {
+            if (!L.podeExcluirRegistro(r)) { toast('Este registro já está sendo enviado ou foi enviado; não dá mais para excluir.', 'erro'); renderHistorico(); return; }
+            if (!confirm('Este registro ainda NÃO foi enviado ao escritório. Excluir mesmo assim? Não dá para desfazer.')) return;
+            await DB.excluirRegistro(r.id);
+            S.registros = S.registros.filter((x) => x.id !== r.id);
+            recomputar(); renderTudo();
+          },
+        }, 'Excluir'));
+      }
+    }
+    const quando = r ? new Date(r.criadoEm).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }) : L.fmtQuando(sv.quando);
+    const etapaTxt = r && r.fluxo && r.fluxo.para ? ' · ' + (r.fluxo.de && r.fluxo.de !== r.fluxo.para ? r.fluxo.de + ' → ' : '') + r.fluxo.para : '';
+    const meta = !r ? quando + ' · ' + (sv.origem === 'Escritório' ? 'lançada pelo escritório' : 'registrada antes, recuperada do escritório')
+      : r.origem === 'escritorio'
+        ? 'Lançamento do escritório · visita de ' + new Date(r.dataVisita).toLocaleDateString('pt-BR') + (r.dataVisitaSemHora ? '' : ' ' + new Date(r.dataVisita).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })) + ' · ' + L.fmtBytes(r.bytes || 0)
+        : quando + etapaTxt + ' · ' + L.fmtBytes(r.bytes || 0) + (r.gps ? (r.gps.manual ? ' · ponto digitado' : ' · GPS ±' + r.gps.acuraciaM + ' m') : r.presenca === 'distancia' ? ' · à distância' : '') + (r.limpo ? ' · arquivos já no escritório' : '');
+    return h('div', { class: 'card reg', 'data-id': id },
+      h('div', { class: 'reg-nome' }, r ? r.nomeRelatorio : tituloVisitaSrv(sv)),
+      h('div', { class: 'reg-meta' }, meta),
+      h('div', null, h('span', { class: 'estado ' + st.tom, 'data-status': st.codigo }, st.texto)),
+      sv && sv.a_conferir ? h('div', { class: 'ajuda' }, 'O escritório está conferindo alguns dados desta visita.') : null,
+      r && r.ultimoErro && r.status !== 'enviado' ? h('div', { class: 'ajuda' }, 'Último erro: ' + r.ultimoErro) : null,
+      aberto ? detalheVisita(it) : null,
+      h('div', { class: 'reg-acoes' }, acoes));
+  }
+  function renderHistorico() {
+    const raiz = $('#view-historico');
+    urlsHist.forEach((u) => URL.revokeObjectURL(u)); urlsHist = [];
+    const itens = itensHistorico();
+    if (!itens.length) { raiz.replaceChildren(h('div', { class: 'vazio' }, 'Nenhum registro ainda.')); return; }
+    raiz.replaceChildren(...itens.map(cardHist));
+  }
+
+  /* ---------- tela: Config ---------- */
+  async function trocarVendedor(v) {
+    const mudou = !!(S.srv.meta && S.srv.meta.vendedor && !L.mesmoVendedor(S.srv.meta.vendedor, v));
+    S.vendedor = v; gravarCfg(); atualizarTopo();
+    if (mudou) { try { await DB.limparCarteira(); } catch (e) { /* segue */ } S.srv = { negocios: [], visitas: [], meta: null }; S.avisos = []; S.vistos = {}; S.entregas = {}; recomputar(); renderTudo(); }
+    S.sync.ultimaTentativa = 0;
+    sincronizar();
+  }
+  function renderConfig() {
+    const raiz = $('#view-config');
+    const campoVend = S.vendedores.length
+      ? (() => { const s = h('select', { id: 'cfg-vendedor', onchange: (e) => { trocarVendedor(e.target.value); } },
+          h('option', { value: '' }, 'Escolha…'), S.vendedores.map((v) => h('option', { value: v }, v))); s.value = S.vendedor; return s; })()
+      : h('input', { type: 'text', id: 'cfg-vendedor', value: S.vendedor, placeholder: 'Seu nome', autocomplete: 'off', onchange: (e) => { trocarVendedor(e.target.value.trim()); } });
+    const ep = h('input', { type: 'url', id: 'cfg-endpoint', value: S.endpoint, placeholder: 'https://script.google.com/macros/s/…/exec', autocomplete: 'off' });
+    const tk = h('input', { type: 'password', id: 'cfg-token', value: S.token, placeholder: 'Código de acesso', autocomplete: 'off' });
+    const infoArm = h('div', { class: 'ajuda', id: 'cfg-armazenamento' }, 'Calculando…');
+    const salvarCfgBtn = h('button', { class: 'btn primario', type: 'button', id: 'cfg-salvar', onclick: () => {
+      S.endpoint = ep.value.trim(); S.token = tk.value.trim(); gravarCfg(); toast('Configuração salva ✓'); enviarPendentes(); S.sync.ultimaTentativa = 0; sincronizar(true);
+    } }, 'Salvar configuração');
+    const teste = h('div', { class: 'ajuda', id: 'cfg-teste' });
+    const ents = Object.keys(S.entregas).map((k) => S.entregas[k]);
+    const bytesEnt = ents.reduce((s, e) => s + (e.bytes || 0), 0);
+    montar(raiz,
+      h('div', { class: 'card' }, h('h2', null, 'Vendedor'), campoVend),
+      h('div', { class: 'card' }, h('h2', null, 'Carteira do escritório'),
+        h('div', { class: 'ajuda', id: 'cfg-sync-info' }, textoSync()),
+        h('div', { class: 'reg-acoes' }, h('button', { class: 'btn', type: 'button', id: 'cfg-sync', onclick: () => { sincronizar(true); } }, '↻ Atualizar carteira agora')),
+        h('p', { class: 'ajuda' }, 'O aparelho se atualiza sozinho com o escritório (status das suas visitas, textos transcritos, avisos de alteração, os negócios da sua carteira e os arquivos de Projetos). Sem sinal, tudo o que já veio continua disponível para consulta.')),
+      h('div', { class: 'card' }, h('h2', null, 'Arquivos de Projetos no aparelho'),
+        h('div', { class: 'ajuda', id: 'cfg-entregas' }, ents.length ? ents.length + ' arquivo' + (ents.length > 1 ? 's' : '') + ' · ' + L.fmtBytes(bytesEnt) + '. Abrem sem internet.' : 'Nenhum arquivo baixado ainda.'),
+        h('div', { class: 'reg-acoes' }, h('button', { class: 'btn', type: 'button', id: 'cfg-baixar', disabled: S.baixando ? true : null, onclick: () => baixarPendentes(null, true) }, S.baixando ? 'Baixando…' : '⬇ Baixar arquivos de Projetos agora')),
+        h('p', { class: 'ajuda' }, 'Os arquivos dos negócios em Apresentação, Negociação ou com projeto pronto baixam sozinhos quando há internet. Arquivos de negócios que saíram da sua carteira são apagados do aparelho.')),
+      h('div', { class: 'card' }, h('h2', null, 'Envio ao escritório'),
+        h('div', { class: 'campo' }, h('div', { class: 'rotulo' }, 'Endereço do recebedor'), ep),
+        h('div', { class: 'campo' }, h('div', { class: 'rotulo' }, 'Código de acesso'), tk, h('div', { class: 'ajuda' }, 'Pessoal: é o código que o escritório entregou para o seu nome.')),
+        h('div', { class: 'reg-acoes' }, salvarCfgBtn,
+          h('button', { class: 'btn', type: 'button', onclick: async () => {
+            S.endpoint = ep.value.trim(); S.token = tk.value.trim(); gravarCfg();
+            teste.textContent = 'Testando…';
+            try {
+              const r = await fetch(S.endpoint + (S.endpoint.indexOf('?') >= 0 ? '&' : '?') + 'acao=ping', { redirect: 'follow' });
+              const j = await r.json();
+              teste.textContent = j && j.ok ? '✓ Recebedor respondeu (versão ' + j.versao + ').' : 'Respondeu, mas algo está errado.';
+            } catch (e) { teste.textContent = '✗ Sem resposta. Sem sinal ou endereço incorreto.'; }
+          } }, 'Testar conexão'),
+          h('button', { class: 'btn', type: 'button', onclick: async () => {
+            const link = location.origin + location.pathname + '#cfg=' + b64uEnc(JSON.stringify({ endpoint: S.endpoint, token: S.token, vendedor: S.vendedor, vendedores: S.vendedores }));
+            try { await navigator.clipboard.writeText(link); toast('Link de configuração copiado.'); } catch (e) { prompt('Copie o link:', link); }
+          } }, 'Copiar link de configuração')),
+        teste,
+        h('p', { class: 'ajuda' }, 'O link de configuração leva endereço, nome e código de acesso para outro aparelho seu. Não envie para outra pessoa.')),
+      h('div', { class: 'card' }, h('h2', null, 'Aparelho'),
+        infoArm,
+        h('div', { class: 'ajuda', id: 'cfg-versao' }, 'Versão do app: ' + L.APP_VERSAO),
+        S.instalar ? h('button', { class: 'btn', type: 'button', onclick: async () => { S.instalar.prompt(); S.instalar = null; renderConfig(); } }, 'Instalar app na tela inicial') : null,
+        h('p', { class: 'ajuda' }, 'Áudios, PDFs e anexos saem do aparelho sozinhos depois que o escritório libera a visita e devolve o texto. Fotos são reduzidas ao anexar (até 1600 px) e vídeos não são aceitos.'))
+    );
+    if (navigator.storage && navigator.storage.estimate) {
+      navigator.storage.estimate().then((e) => {
+        const persistente = navigator.storage.persisted ? navigator.storage.persisted() : Promise.resolve(false);
+        persistente.then((p) => { infoArm.textContent = 'Armazenamento: ' + L.fmtBytes(e.usage || 0) + ' usados · proteção contra limpeza: ' + (p ? 'ativa' : 'não concedida'); });
+      }).catch(() => { infoArm.textContent = ''; });
+    } else infoArm.textContent = '';
+  }
+
+  /* ---------- topo, abas, vendedor ---------- */
+  function abaDaTela(t) {
+    if (t === 'lista') return 'negocios';
+    if (t === 'ficha') return S.fichaDe === 'lista' ? 'negocios' : 'funil';
+    if (t === 'visita') return S.visitaDe === 'lista' || (S.visitaDe === 'ficha' && S.fichaDe === 'lista') ? 'negocios' : 'funil';
+    if (t === 'historico' || t === 'config') return t;
+    return 'funil';
+  }
+  function atualizarTopo() {
+    const online = navigator.onLine;
+    const pill = $('#pill-rede');
+    pill.textContent = online ? 'online' : 'sem sinal';
+    pill.className = 'pill' + (online ? '' : ' offline');
+    $('#topo-vendedor').textContent = S.vendedor || 'defina o vendedor em Config';
+    const pend = S.registros.filter((r) => r.status !== 'enviado').length;
+    $('#topo-pendentes').textContent = S.enviando ? 'enviando…' : pend ? pend + ' pendente' + (pend > 1 ? 's' : '') : (S.registros.length ? 'tudo enviado ✓' : '');
+    const abaFunil = document.querySelector('#abas button[data-aba=funil]');
+    if (abaFunil) {
+      const na = avisosPend().length;
+      abaFunil.textContent = na ? 'Funil (' + na + ')' : 'Funil';
+      abaFunil.title = na ? na + ' aviso' + (na > 1 ? 's' : '') + ' do escritório' : '';
+    }
+  }
+  const TELAS = ['funil', 'etapa', 'lista', 'ficha', 'visita', 'historico', 'config'];
+  function renderTela() {
+    ({ funil: renderFunil, etapa: renderEtapa, lista: renderLista, ficha: renderFicha, visita: renderVisita, historico: renderHistorico, config: renderConfig }[S.tela] || renderFunil)();
+  }
+  function mostrarTela(t) {
+    S.tela = t;
+    TELAS.forEach((x) => { $('#view-' + x).hidden = x !== t; });
+    const aba = abaDaTela(t);
+    document.querySelectorAll('#abas button').forEach((b) => b.classList.toggle('ativa', b.dataset.aba === aba));
+    $('#barra-salvar').hidden = t !== 'visita';
+    atualizarTopo();
+    renderTela();
+    window.scrollTo(0, 0);
+  }
+  // não refaz a tela da visita no meio de uma gravação ou digitação: ela só muda por ações do próprio vendedor
+  function renderTudo() {
+    atualizarTopo();
+    if (S.tela === 'visita') return;
+    const foco = document.activeElement;
+    if (S.tela === 'lista' && foco && foco.id === 'busca') { renderItensLista(); renderSyncInfo(); return; } // não tira o teclado de quem está digitando
+    renderTela();
+  }
+
+  function pedirVendedor() {
+    const campo = S.vendedores.length
+      ? (() => { const s = h('select', { id: 'modal-vendedor' }, h('option', { value: '' }, 'Escolha seu nome…'), S.vendedores.map((v) => h('option', { value: v }, v))); return s; })()
+      : h('input', { type: 'text', id: 'modal-vendedor', placeholder: 'Seu nome completo', autocomplete: 'off' });
+    modal([h('h3', null, 'Quem é você?'), h('p', { class: 'ajuda' }, 'O nome vai na frente de cada relatório que você enviar. Use o mesmo nome cadastrado no escritório.'), campo,
+      h('button', { class: 'btn primario', type: 'button', id: 'modal-vendedor-ok', onclick: () => {
+        const v = campo.value.trim();
+        if (!v) { toast('Informe seu nome.', 'erro'); return; }
+        fecharModal(); trocarVendedor(v); if (S.tela === 'config') renderConfig();
+      } }, 'Continuar')]);
+  }
+
+  /* ---------- início ---------- */
+  async function iniciar() {
+    const c = lerCfg();
+    S.vendedor = c.vendedor || ''; S.endpoint = c.endpoint || ''; S.token = c.token || ''; S.vendedores = c.vendedores || [];
+    const veioLink = aplicarLinkConfig();
+    document.body.append(h('datalist', { id: 'dl-municipios' }, L.MUNICIPIOS.map((m) => h('option', { value: m }))));
+    try { S.registros = await DB.todosRegistros(); } catch (e) { S.registros = []; toast('Armazenamento local indisponível neste navegador.', 'erro'); }
+    try {
+      const r = await Promise.all([DB.todos('negocios'), DB.todos('visitas_srv'), DB.get('meta', 'sync'), DB.get('meta', 'avisos'), DB.get('meta', 'avisos_vistos'), DB.todos('entregaveis')]);
+      S.srv = { negocios: r[0] || [], visitas: r[1] || [], meta: r[2] || null };
+      S.avisos = Array.isArray(r[3]) ? r[3] : [];
+      S.vistos = {};
+      (Array.isArray(r[4]) ? r[4] : []).forEach((k) => { S.vistos[k] = true; });
+      S.entregas = {};
+      (r[5] || []).forEach((e) => { S.entregas[e.chave] = e; });
+    } catch (e) { S.srv = { negocios: [], visitas: [], meta: null }; S.avisos = []; S.vistos = {}; S.entregas = {}; }
+    recomputar();
+    try { S.draft = (await DB.get('rascunho', 'atual')) || novoDraft(); } catch (e) { S.draft = novoDraft(); }
+    const base = novoDraft();
+    S.draft = Object.assign(base, S.draft);
+    S.draft.texto = Object.assign(novoDraft().texto, S.draft.texto);
+    if (!S.draft.digitado) S.draft.digitado = {};
+    if (!Array.isArray(S.draft.anexos)) S.draft.anexos = [];
+    // rascunho da versão 1.x (sem etapa de destino) ou de negócio que não existe mais: começa do zero
+    if (S.draft.negocioSel && (!S.draft.destino || (S.draft.negocioSel !== 'NOVO' && !negocioPorId(S.draft.negocioSel)))) S.draft = novoDraft();
+
+    document.querySelectorAll('#abas button').forEach((b) => b.addEventListener('click', () => mostrarTela(b.dataset.aba === 'negocios' ? 'lista' : b.dataset.aba)));
+    $('#btn-salvar').addEventListener('click', salvar);
+    window.addEventListener('online', () => { atualizarTopo(); enviarPendentes(); S.sync.ultimaTentativa = 0; sincronizar(); });
+    window.addEventListener('offline', atualizarTopo);
+    window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); S.instalar = e; if (S.tela === 'config') renderConfig(); });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible') return;
+      if (S.tela === 'visita' && precisaGps() && !coordManual() && (!S.gps.best || Date.now() - S.gps.best.ts > 10 * 60000)) iniciarGPS();
+      enviarPendentes();
+      sincronizarSePassou();
+    });
+    setInterval(() => { if (navigator.onLine) { enviarPendentes(); sincronizarSePassou(); } }, 90000);
+
+    if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+
+    await limparArquivosLiberados();
+    mostrarTela('funil');
+    if (!S.vendedor) pedirVendedor();
+    if (veioLink) toast('Configuração recebida ✓');
+    enviarPendentes();
+    sincronizar();
+  }
+
+  window.__CRM = { S, DB, L, sincronizar, recomputar, iniciarVisita, salvar, baixarPendentes, enviarPendentes, mostrarTela }; // facilita testes e diagnóstico
   iniciar();
 })();
