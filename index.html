@@ -1,86 +1,54 @@
 <!DOCTYPE html>
 <html lang="pt-BR">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0b5d4b">
-<meta name="color-scheme" content="light">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="CRM Gestão">
-<meta name="referrer" content="no-referrer">
-<title>CRM Irrigação</title>
-<link rel="manifest" href="manifest.webmanifest">
-<link rel="icon" href="icons/icon-192.png" type="image/png">
-<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
-<link rel="stylesheet" href="style.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#1f6b3a">
+  <meta name="mobile-web-app-capable" content="yes">
+  <title>CRM Visitas · Copasul</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="funil.css">
 </head>
 <body>
-<header class="topo" id="topo">
-  <div class="topo-linha">
-    <h1 id="titulo-app">CRM Irrigação</h1>
-    <div class="topo-acoes">
-      <button class="icone" id="btn-lancar" type="button" aria-label="Lançar visita" title="Lançar visita" hidden>＋</button>
-      <button class="icone" id="btn-atualizar" type="button" aria-label="Atualizar" title="Atualizar">⟳</button>
-      <button class="icone" id="btn-menu" type="button" aria-label="Menu" title="Menu">⋮</button>
+  <header class="topo">
+    <div class="topo-linha">
+      <strong>CRM Visitas</strong>
+      <span id="pill-rede" class="pill">online</span>
     </div>
+    <div class="topo-linha pequeno">
+      <span id="topo-vendedor">—</span>
+      <span id="topo-pendentes"></span>
+    </div>
+  </header>
+
+  <main>
+    <section id="view-funil" class="view"></section>
+    <section id="view-etapa" class="view" hidden></section>
+    <section id="view-lista" class="view" hidden></section>
+    <section id="view-ficha" class="view" hidden></section>
+    <section id="view-visita" class="view" hidden></section>
+    <section id="view-historico" class="view" hidden></section>
+    <section id="view-config" class="view" hidden></section>
+  </main>
+
+  <div id="barra-salvar" class="barra-salvar" hidden>
+    <button id="btn-salvar" class="btn grande primario" type="button">Salvar registro</button>
   </div>
-  <nav class="abas" id="abas" aria-label="Seções" hidden>
-    <button type="button" data-aba="visitas" aria-pressed="true">Visitas<span class="n" id="n-visitas"></span></button>
-    <button type="button" data-aba="negocios" aria-pressed="false">Negócios</button>
-    <button type="button" data-aba="bi" aria-pressed="false">BI</button>
+
+  <nav class="abas" id="abas">
+    <button type="button" data-aba="funil" class="ativa">Funil</button>
+    <button type="button" data-aba="negocios">Negócios</button>
+    <button type="button" data-aba="historico">Histórico</button>
+    <button type="button" data-aba="config">Config</button>
   </nav>
-  <div id="faixa-estado" class="faixa" hidden></div>
-</header>
 
-<main id="principal">
-  <section id="tela-config" class="cartao" hidden></section>
+  <div id="modal" class="modal" hidden></div>
+  <div id="toast" class="toast" hidden></div>
 
-  <section id="tela-feed" hidden>
-    <div class="filtros" id="filtros"></div>
-    <div class="busca-linha">
-      <input id="busca" type="search" placeholder="Buscar cliente…" autocomplete="off" aria-label="Buscar">
-      <select id="filtro-vendedor" aria-label="Vendedor"></select>
-    </div>
-    <div id="resumo-lista" class="resumo"></div>
-    <div id="lista" class="lista"></div>
-  </section>
-
-  <section id="tela-negocios" hidden>
-    <div class="busca-linha">
-      <input id="neg-busca" type="search" placeholder="Buscar cliente, fazenda, município…" autocomplete="off" aria-label="Buscar negócio">
-      <select id="neg-vendedor" aria-label="Dono do negócio"></select>
-      <select id="neg-etapa" aria-label="Etapa"></select>
-    </div>
-    <div id="neg-resumo" class="resumo"></div>
-    <div id="neg-lista" class="lista lista-negocios"></div>
-  </section>
-
-  <section id="tela-bi" class="cartao" hidden></section>
-</main>
-
-<div id="barra-lote" class="barra-lote" hidden>
-  <span id="lote-texto"></span>
-  <div class="lote-botoes">
-    <button type="button" class="b-ok" id="lote-liberar">Liberar</button>
-    <button type="button" class="b-no" id="lote-rejeitar">Rejeitar</button>
-    <button type="button" class="b-perigo" id="lote-excluir">Excluir</button>
-    <button type="button" class="b-sec" id="lote-limpar" aria-label="Limpar seleção">✕</button>
-  </div>
-</div>
-
-<div id="barra-neg" class="barra-lote" hidden>
-  <span id="neg-lote-texto"></span>
-  <div class="lote-botoes">
-    <button type="button" class="b-pri" id="neg-lote-trocar">Passar para outro vendedor</button>
-    <button type="button" class="b-sec" id="neg-lote-limpar" aria-label="Limpar seleção">✕</button>
-  </div>
-</div>
-
-<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-
-<script src="logic.js"></script>
-<script src="app.js"></script>
+  <script src="logic.js"></script>
+  <script src="app.js"></script>
 </body>
 </html>
