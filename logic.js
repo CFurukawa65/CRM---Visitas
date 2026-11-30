@@ -1,695 +1,487 @@
-/* logic.js — regras puras do app CRM Copasul do vendedor (sem DOM). 2.0.0 — funil de 8 etapas.
- * Roda no navegador (window.Logic) e no node (module.exports), para poder ser testado.
- * Espelha o Processador 4.0.0: nomes das etapas, regra da situação em Projetos e lista de campos (um teste confere). */
+/* CRM Irrigação · Administrador — lógica pura (sem DOM), testada em Node e usada pelo app.js. */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
-  else root.Logic = factory();
+  else root.Logica = factory();
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  const APP_VERSAO = '2.0.0';
-  const MESES = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
+  var MESES = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
+  var STATUS = ['Pendente', 'Liberada', 'Rejeitada'];
+  var ROTULO_STATUS = { Pendente: 'Pendente', Liberada: 'Liberada', Rejeitada: 'Rejeitada' };
 
-  /* ---------- funil: as 8 etapas (nomes oficiais, iguais aos do Processador) ---------- */
-  const ETAPAS = [
-    { v: 'Prospecção', t: 'Prospecção', n: 1 },
-    { v: 'Oportunidade Mapeada', t: 'Oportunidade Mapeada', n: 2 },
-    { v: 'Projetos', t: 'Projetos', n: 3 },
-    { v: 'Apresentação', t: 'Apresentação', n: 4 },
-    { v: 'Negociação', t: 'Negociação', n: 5 },
-    { v: 'Fechamento', t: 'Fechamento', n: 6 },
-    { v: 'Perdidos', t: 'Perdidos', n: 7 },
-    { v: 'Arquivado', t: 'Arquivado', n: 8 },
-  ];
-  const ETAPA_NOMES = ETAPAS.map((e) => e.v);
-  const ETAPA_PROJETOS = 'Projetos';
-  const SUB_AGUARDANDO = 'Aguardando Projetos';
-  const SUB_PRONTO = 'Projeto Pronto';
-  const ORIGEM_PROJETOS = 'projetos';
+  function ehNum(v) { return v !== '' && v !== null && v !== undefined && isFinite(Number(v)); }
 
-  /** Para onde um negócio pode ir a partir de cada etapa (spec 3.2 + saídas flexíveis: arquivar de qualquer etapa aberta, perder de Apresentação/Negociação). */
-  const SAIDAS = {
-    'Prospecção': ['Oportunidade Mapeada', 'Arquivado'],
-    'Oportunidade Mapeada': ['Projetos', 'Arquivado'],
-    'Projetos': ['Apresentação', 'Arquivado'],
-    'Apresentação': ['Negociação', 'Perdidos', 'Arquivado'],
-    'Negociação': ['Fechamento', 'Perdidos', 'Arquivado'],
-    'Fechamento': [],
-    'Perdidos': [],
-    'Arquivado': ['Oportunidade Mapeada', 'Projetos', 'Apresentação'],
-  };
-  const TITULO_ORIGEM = {
-    'Oportunidade Mapeada|Prospecção': 'Avançar de Prospecção',
-    'Projetos|Oportunidade Mapeada': 'Enviar de Oportunidade Mapeada',
-    'Apresentação|Projetos': 'Vindos de Projetos',
-    'Negociação|Apresentação': 'Avançar de Apresentação',
-    'Fechamento|Negociação': 'Fechar de Negociação',
-    'Perdidos|Negociação': 'Mover de Negociação',
-    'Perdidos|Apresentação': 'Mover de Apresentação',
-  };
-
-  const semAcento = (s) => String(s == null ? '' : s).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
-
-  /** Qualquer nome de etapa (inclusive os do CRM antigo) → nome oficial. Igual a canonEtapa_ do Processador. Desconhecida volta como veio. */
-  function canonEtapa(v) {
-    const bruto = String(v == null ? '' : v).trim();
-    const t = semAcento(bruto);
-    if (!t) return '';
-    for (let i = 0; i < ETAPA_NOMES.length; i++) if (semAcento(ETAPA_NOMES[i]) === t) return ETAPA_NOMES[i];
-    if (/descart|arquiv/.test(t)) return 'Arquivado';
-    if (/ganho|fechad|fechamento/.test(t)) return 'Fechamento';
-    if (/perd/.test(t)) return 'Perdidos';
-    if (/negoci/.test(t)) return 'Negociação';
-    if (/apresent/.test(t)) return 'Apresentação';
-    if (/projeto/.test(t)) return 'Projetos';
-    if (/oportunid|mapead/.test(t)) return 'Oportunidade Mapeada';
-    if (/prospec/.test(t)) return 'Prospecção';
-    return bruto;
+  /** 1234567.5 → "1.234.567,50" */
+  function fmtNum(n, casas) {
+    if (!ehNum(n)) return '';
+    casas = casas === undefined ? 0 : casas;
+    var neg = Number(n) < 0;
+    var p = Math.abs(Number(n)).toFixed(casas).split('.');
+    return (neg ? '-' : '') + p[0].replace(/\B(?=(\d{3})+(?!\d))/g, '.') + (p.length > 1 ? ',' + p[1] : '');
   }
+  function fmtReais(n, casas) { return ehNum(n) ? 'R$ ' + fmtNum(n, casas === undefined ? 0 : casas) : ''; }
 
-  /* ---------- listas fechadas ---------- */
-  const MOTIVOS_GANHO = ['Parcelamento RP', 'Preferência pela Marca', 'Qualidade de Projeto', 'Preço', 'Condições de Pagamento', 'Prazo de Entrega'];
-  const MOTIVOS_PERDA = ['Preço', 'Condição de pagamento', 'Problema de relacionamento', 'Preferência por Marca', 'Falta de Atendimento'];
-  const ORIGENS = ['Carteira de vendas', 'Indicação de parceiros', 'Canais Digitais', 'Eventos', 'Campanha Fábrica', 'Marketing'];
-  const CAPTACOES = ['Indicação Cliente', 'Indicação Parceiro', 'Pesquisa Outorga', 'Pesquisa Área', 'Trajeto'];
-  const SEGMENTOS = ['Grãos', 'Pecuária', 'Cana'];
-  const TIPOS_SISTEMA = ['Pivô central', 'Carretel', 'Aspersão', 'Gotejamento', 'Dejetos', 'Outro'];
-  const SLOTS_ENTREGA = [
-    { k: 'croqui', t: 'Croqui (KML/PDF)' },
-    { k: 'projeto', t: 'Projeto / Fichas técnicas' },
-    { k: 'apresentacao', t: 'Apresentação formal' },
-    { k: 'proposta_outorga', t: 'Proposta de outorga' },
-    { k: 'proposta_licenciamento', t: 'Proposta de licenciamento' },
-  ];
-  /** Municípios da região (mesma lista do Processador; ajuda na digitação e na transcrição). */
-  const MUNICIPIOS = [
-    'Bandeirantes', 'Jaraguari', 'Rochedo', 'Campo Grande', 'Sidrolândia', 'Maracaju', 'Antônio João', 'Ponta Porã',
-    'Amambai', 'Tacuru', 'Ribas do Rio Pardo', 'Santa Rita do Pardo', 'Bataguassu', 'Anaurilândia', 'Batayporã',
-    'Taquarussu', 'Nova Andradina', 'Ivinhema', 'Jateí', 'Novo Horizonte do Sul', 'Naviraí', 'Angélica',
-    'Nova Alvorada do Sul', 'Rio Brilhante', 'Dourados', 'Laguna Carapã', 'Fátima do Sul', 'Deodápolis',
-    'Vicentina', 'Caarapó', 'Juti', 'Itaquiraí', 'Iguatemi', 'Eldorado', 'Mundo Novo',
-  ];
-
-  const asOpcoes = (arr) => arr.map((x) => ({ v: x, t: x }));
-
-  /* ---------- definição dos campos ----------
-   * tipo: texto_voz | texto | telefone | voz (voz OU digitado) | opcoes | estrelas | mes | data | sim_nao | multi | valor | arquivo
-   * max: duração máxima da gravação (s). numero: grava como número. grupo: ident (só negócio novo) | campo | sistema (o app só mostra) | legado.
-   * key/tipo/rotulo dos campos (fora ident e arquivo) são iguais aos do Processador — um teste confere. */
-  const CAMPOS = [
-    // identificação (negócio novo): cliente e fazenda só digitados; município digitado OU por voz; telefone sempre digitado e opcional
-    { key: 'cliente', grupo: 'ident', tipo: 'texto', rotulo: 'Nome do cliente', exemplo: 'Ex.: Valdemir Rossini', obrigatorio: true },
-    { key: 'fazenda', grupo: 'ident', tipo: 'texto', rotulo: 'Fazenda', exemplo: 'Ex.: Fazenda Samambaia' },
-    { key: 'municipio', grupo: 'ident', tipo: 'texto_voz', rotulo: 'Município', exemplo: 'Ex.: Batayporã', max: 30 },
-    { key: 'telefone', grupo: 'ident', tipo: 'telefone', rotulo: 'Telefone', exemplo: 'Ex.: (67) 99999-0000' },
-    // narrativos (voz ou digitação)
-    { key: 'assunto', grupo: 'campo', tipo: 'voz', rotulo: 'O que foi tratado na visita', exemplo: 'Ex.: Apresentei o projeto de 6 pivôs; o cliente quer ajustar o valor', max: 180 },
-    { key: 'observacoes', grupo: 'campo', tipo: 'voz', rotulo: 'Observações gerais (fale à vontade)', exemplo: 'Ex.: Cliente comparando com outra marca; decide depois da colheita', max: 300 },
-    { key: 'proxima_acao', grupo: 'campo', tipo: 'voz', rotulo: 'Próxima ação', exemplo: 'Ex.: Voltar na sexta com o valor ajustado', max: 90 },
-    { key: 'requisitos', grupo: 'campo', tipo: 'voz', rotulo: 'Requisitos do projeto', exemplo: 'Ex.: 2 pivôs de 80 ha, captação no córrego a 1,2 km, energia trifásica no local', max: 240 },
-    { key: 'energia_eletrica', grupo: 'campo', tipo: 'voz', rotulo: 'Energia elétrica', exemplo: 'Ex.: Rede trifásica a 800 m; cliente pediu a ligação à concessionária', max: 90 },
-    { key: 'implantacao', grupo: 'campo', tipo: 'voz', rotulo: 'Implantação do projeto', exemplo: 'Ex.: Obra civil por conta do cliente; montagem em março', max: 120 },
-    { key: 'participantes', grupo: 'campo', tipo: 'voz', rotulo: 'Participantes da reunião', exemplo: 'Ex.: Valdemir, o filho Marcos e o gerente da fazenda', max: 60 },
-    { key: 'concorrente_nome', grupo: 'campo', tipo: 'voz', rotulo: 'Qual concorrente?', exemplo: 'Ex.: Bauer', max: 60, mostrarSe: { key: 'concorrente', igual: 'sim' } },
-    { key: 'pagamento_detalhe', grupo: 'campo', tipo: 'voz', rotulo: 'Detalhe do pagamento', exemplo: 'Ex.: Financiamento BB, entrada de 20%', max: 90 },
-    // seleções, datas, valores
-    { key: 'captacao', grupo: 'campo', tipo: 'opcoes', rotulo: 'Captação', opcoes: asOpcoes(CAPTACOES) },
-    { key: 'previsao_contato', grupo: 'campo', tipo: 'data', rotulo: 'Previsão de contato' },
-    { key: 'data_visita_prevista', grupo: 'campo', tipo: 'data', rotulo: 'Data para visita' },
-    { key: 'responsavel', grupo: 'campo', tipo: 'texto', rotulo: 'Nome do responsável', exemplo: 'Ex.: Marcos (filho do proprietário)' },
-    { key: 'tipo_sistema', grupo: 'campo', tipo: 'opcoes', rotulo: 'Tipo de sistema do projeto', opcoes: asOpcoes(TIPOS_SISTEMA) },
-    { key: 'segmentacao', grupo: 'campo', tipo: 'multi', rotulo: 'Segmentação do cliente', opcoes: asOpcoes(SEGMENTOS) },
-    { key: 'data_entrega_prevista', grupo: 'campo', tipo: 'data', rotulo: 'Entrega prevista do projeto' },
-    { key: 'probabilidade', grupo: 'campo', tipo: 'estrelas', rotulo: 'Probabilidade de compra' },
-    { key: 'previsao_compra', grupo: 'campo', tipo: 'mes', rotulo: 'Previsão de compra' },
-    { key: 'valor_apresentado', grupo: 'campo', tipo: 'valor', numero: true, rotulo: 'Valor apresentado (R$)' },
-    { key: 'valor_fechado', grupo: 'campo', tipo: 'valor', numero: true, rotulo: 'Valor fechado (R$)' },
-    { key: 'concorrente', grupo: 'campo', tipo: 'sim_nao', rotulo: 'Tem concorrente?' },
-    { key: 'concorrente_valor', grupo: 'campo', tipo: 'valor', numero: true, rotulo: 'Valor do concorrente (R$)' },
-    { key: 'pagamento_tipo', grupo: 'campo', tipo: 'opcoes', rotulo: 'Pagamento', opcoes: [{ v: 'Próprio', t: 'Recurso próprio' }, { v: 'Financiado', t: 'Financiamento' }] },
-    { key: 'motivo', grupo: 'campo', tipo: 'opcoes', rotulo: 'Motivo' },
-    { key: 'proxima_acao_data', grupo: 'campo', tipo: 'data', rotulo: 'Data da próxima ação' },
-    { key: 'origem', grupo: 'campo', tipo: 'opcoes', rotulo: 'Origem do contato', opcoes: asOpcoes(ORIGENS) },
-    // o app só mostra (quem decide é o funil / Projetos)
-    { key: 'etapa', grupo: 'sistema', tipo: 'opcoes', rotulo: 'Etapa do funil', opcoes: ETAPAS },
-    { key: 'substatus', grupo: 'sistema', tipo: 'opcoes', rotulo: 'Situação em Projetos', opcoes: asOpcoes([SUB_AGUARDANDO, SUB_PRONTO]) },
-    // arquivo (não entra na conferência com o Processador)
-    { key: 'pdf', grupo: 'campo', tipo: 'arquivo', rotulo: 'PDF do projeto (planilha do orçamento)' },
-    // legado: estimativas da 1.x; continuam legíveis na ficha e no histórico
-    { key: 'est_pivos', grupo: 'legado', tipo: 'voz', numero: true, rotulo: 'Nº de pivôs (estimativa)', exemplo: 'Diga só o número. Ex.: seis', max: 15 },
-    { key: 'est_hectares', grupo: 'legado', tipo: 'voz', numero: true, rotulo: 'Hectares (estimativa)', exemplo: 'Diga só o número. Ex.: quatrocentos e cinquenta', max: 15 },
-  ];
-
-  const campoPorChave = (k) => CAMPOS.find((c) => c.key === k);
-  const camposAudio = () => CAMPOS.filter((c) => c.tipo === 'voz' || c.tipo === 'texto_voz').map((c) => c.key);
-
-  /* ---------- formulário de cada etapa ----------
-   * itens: ordem na tela. obrig: exige preenchimento. rotulo: texto próprio da etapa. sempre: aparece mesmo com mostrarSe.
-   * gps: bloco de local (GPS ou coordenada manual). anexos: KML/KMZ/fotos para a engenharia. entregaveis: arquivos recebidos de Projetos.
-   * proposta: PDF/planilha da proposta ('opcional' ou true = bloco em destaque). anexosObrig: exige ≥1 KML/KMZ ou foto ao entrar na etapa. */
-  const FORMS = {
-    'Prospecção': { gps: true, itens: [
-      { k: 'captacao' }, { k: 'previsao_contato' }, { k: 'observacoes', rotulo: 'Observações' },
-    ] },
-    'Oportunidade Mapeada': { gps: true, itens: [
-      { k: 'data_visita_prevista' }, { k: 'responsavel' }, { k: 'tipo_sistema' }, { k: 'segmentacao' },
-      { k: 'assunto', rotulo: 'Informações coletadas' }, { k: 'proxima_acao' }, { k: 'proxima_acao_data' },
-    ] },
-    'Projetos': { gps: true, anexos: true, anexosObrig: true, itens: [
-      { k: 'tipo_sistema', obrig: true }, { k: 'data_entrega_prevista' },
-      { k: 'requisitos', obrig: true, rotulo: 'Requisitos do projeto (detalhes essenciais de campo)' }, { k: 'observacoes', rotulo: 'Observações' },
-    ] },
-    'Apresentação': { entregaveis: true, itens: [
-      { k: 'energia_eletrica' }, { k: 'pagamento_tipo', rotulo: 'Forma de pagamento' }, { k: 'pagamento_detalhe' }, { k: 'implantacao' },
-      { k: 'previsao_compra' }, { k: 'proxima_acao_data', rotulo: 'Data da próxima reunião' },
-      { k: 'assunto', rotulo: 'Resumo da apresentação' }, { k: 'proxima_acao' },
-    ] },
-    'Negociação': { proposta: 'opcional', itens: [
-      { k: 'valor_apresentado', obrig: true }, { k: 'probabilidade', rotulo: 'Temperatura do negócio (1 a 5 estrelas)' },
-      { k: 'pagamento_tipo', rotulo: 'Modalidade' }, { k: 'pagamento_detalhe', rotulo: 'Condição de pagamento / linha de crédito e banco' },
-      { k: 'concorrente' }, { k: 'concorrente_nome' }, { k: 'participantes' },
-      { k: 'assunto', rotulo: 'Resumo da negociação' }, { k: 'previsao_compra' }, { k: 'proxima_acao_data', rotulo: 'Data da próxima reunião' }, { k: 'proxima_acao' },
-    ] },
-    'Fechamento': { proposta: true, itens: [
-      { k: 'valor_fechado', obrig: true }, { k: 'motivo', rotulo: 'Motivo do ganho' }, { k: 'implantacao', rotulo: 'Implantação' },
-      { k: 'assunto', obrig: true, rotulo: 'Condições de fechamento (prazos, parceiros e responsáveis)' },
-    ] },
-    'Perdidos': { itens: [
-      { k: 'motivo', obrig: true, rotulo: 'Motivo da perda' }, { k: 'concorrente_nome', sempre: true, rotulo: 'Qual concorrente?' }, { k: 'concorrente_valor' },
-      { k: 'assunto', rotulo: 'Detalhes adicionais (opcional)' },
-    ] },
-    'Arquivado': { itens: [
-      { k: 'assunto', obrig: true, rotulo: 'Motivo do arquivamento' }, { k: 'proxima_acao_data', rotulo: 'Previsão de retorno' },
-    ] },
-  };
-
-  const formDaEtapa = (etapa) => FORMS[etapa] || { itens: [] };
-
-  /** Motivos válidos para a etapa de destino (lista de valores) ou null quando a etapa não tem lista. */
-  function motivosDaEtapa(etapa) {
-    return etapa === 'Fechamento' ? MOTIVOS_GANHO : etapa === 'Perdidos' ? MOTIVOS_PERDA : null;
-  }
-
-  function opcoesDoCampo(def, etapa) {
-    if (def.key === 'motivo') return asOpcoes(motivosDaEtapa(etapa) || []);
-    return def.opcoes || [];
-  }
-
-  function campoVisivel(def, valores) {
-    const m = def.mostrarSe;
-    if (!m) return true;
-    const v = valores ? valores[m.key] : undefined;
-    if (m.igual !== undefined) return v === m.igual;
-    if (m.em) return m.em.indexOf(v) >= 0;
-    return true;
-  }
-
-  /** Campos do formulário da etapa, na ordem da tela, já com o texto e a obrigatoriedade daquela etapa: [{ def, item }]. */
-  function camposDoForm(etapa, valores) {
-    const f = formDaEtapa(etapa);
-    const out = [];
-    f.itens.forEach((it) => {
-      const base = campoPorChave(it.k);
-      if (!base) return;
-      const def = Object.assign({}, base, it.rotulo ? { rotulo: it.rotulo } : {}, { obrigatorio: !!it.obrig });
-      if (!it.sempre && !campoVisivel(def, valores)) return;
-      out.push({ def, item: it });
-    });
-    return out;
-  }
-
-  /* ---------- regra da situação em Projetos e mescla de campos (espelha camposEfetivos_ do Processador) ---------- */
-  /** Aplica os campos tocados de UMA visita ao estado do negócio: null apaga; a etapa vira o nome oficial;
-   *  ao tocar em Projetos a situação vira "Aguardando Projetos" (se a visita não disser outra); em outra etapa a situação some;
-   *  pacote do Portal de Projetos (origem 'projetos') marca "Projeto Pronto". */
-  function aplicarCampos(estado, campos, origem) {
-    campos = campos || {};
-    Object.keys(campos).forEach((k) => { if (campos[k] === null) delete estado[k]; else estado[k] = campos[k]; });
-    const e = campos.etapa;
-    if (typeof e === 'string' && e) {
-      estado.etapa = canonEtapa(e);
-      if (estado.etapa === ETAPA_PROJETOS) { if (campos.substatus === undefined) estado.substatus = SUB_AGUARDANDO; }
-      else delete estado.substatus;
-    }
-    if (origem === ORIGEM_PROJETOS) estado.substatus = SUB_PRONTO;
-    return estado;
-  }
-
-  const etapaDe = (n) => canonEtapa(((n && n.campos) || {}).etapa);
-  const substatusDe = (n) => {
-    const c = (n && n.campos) || {};
-    if (etapaDe(n) !== ETAPA_PROJETOS) return '';
-    return c.substatus || SUB_AGUARDANDO;
-  };
-  const itensEntrega = (n) => (n && n.entrega && Array.isArray(n.entrega.itens) ? n.entrega.itens.filter((i) => i && i.id) : []);
-  /** Projeto pronto = a engenharia entregou (situação "Projeto Pronto" ou há arquivos entregues). */
-  const projetoPronto = (n) => substatusDe(n) === SUB_PRONTO || (etapaDe(n) === ETAPA_PROJETOS && itensEntrega(n).length > 0);
-
-  /* ---------- números, valores e coordenadas digitados ---------- */
-  /** "R$ 6.162.000,00" / "6162000" / "6.162.000" / "1500,50" / "1.5" → número; vazio ou inválido → null. */
-  function parseValor(s) {
-    if (typeof s === 'number') return isFinite(s) && s >= 0 ? s : null;
-    let t = String(s == null ? '' : s).replace(/R\$|\s/gi, '');
-    if (!t || !/^\d[\d.,]*$/.test(t)) return null;
-    if (t.indexOf(',') >= 0) t = t.replace(/\./g, '').replace(',', '.');
-    else if (/^\d{1,3}(\.\d{3})+$/.test(t)) t = t.replace(/\./g, '');
-    const n = Number(t);
-    return isFinite(n) ? Math.round(n * 100) / 100 : null;
-  }
-
-  /** "-21.5, -52.3" / "-21,5 -52,3" / "-21,5; -52,3" → { lat, lng }; senão null. Latitude ±90, longitude ±180. */
-  function parseCoord(s) {
-    const t = String(s == null ? '' : s).replace(/[−–—]/g, '-');
-    const nums = t.match(/-?\d+(?:[.,]\d+)?/g);
-    if (!nums || nums.length !== 2) return null;
-    const lat = Number(nums[0].replace(',', '.')), lng = Number(nums[1].replace(',', '.'));
-    if (!isFinite(lat) || !isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
-    return { lat, lng };
-  }
-  /** Coordenada fora do Brasil quase sempre é erro de digitação (sinal trocado, latitude/longitude invertidas). */
-  const coordNoBrasil = (c) => !!c && c.lat >= -34 && c.lat <= 6 && c.lng >= -74 && c.lng <= -34;
-
-  /** R$/ha de um valor sobre a área do projeto; null sem área. */
-  function valorHa(valor, area) {
-    return typeof valor === 'number' && isFinite(valor) && valor > 0 && typeof area === 'number' && isFinite(area) && area > 0 ? Math.round(valor / area * 100) / 100 : null;
-  }
-  /** Área (ha) do projeto vigente do negócio, ou null. */
-  const areaDoNegocio = (n) => (n && n.projeto && typeof n.projeto.area_ha === 'number' && n.projeto.area_ha > 0 ? n.projeto.area_ha : null);
-
-  /* ---------- anexos de campo ---------- */
-  const FOTO_MAX_LADO = 1600, FOTO_QUALIDADE = 0.8;
-  const MAX_KML_BYTES = 8 * 1048576, MAX_PROPOSTA_BYTES = 8 * 1048576, MAX_ARQUIVO_BYTES = 12 * 1048576;
-  const ehVideo = (nome, mime) => /^video\//i.test(String(mime || '')) || /\.(mp4|mov|avi|mkv|3gp|m4v|wmv|mpg|mpeg|flv)$/i.test(String(nome || ''));
-  /** 'kml' | 'foto' | 'proposta' | 'video' | '' (tipo não aceito neste app). */
-  function tipoAnexo(nome, mime) {
-    const n = String(nome || '').toLowerCase(), m = String(mime || '').toLowerCase();
-    if (ehVideo(n, m)) return 'video';
-    if (/\.(kml|kmz)$/.test(n) || /vnd\.google-earth/.test(m)) return 'kml';
-    if (/^image\//.test(m) || /\.(jpe?g|png|webp|heic|heif)$/.test(n)) return 'foto';
-    if (/\.(xlsx|xls|csv)$/.test(n) || /spreadsheet|ms-excel|csv/.test(m)) return 'proposta';
-    return '';
-  }
-  /** Mensagem de erro (texto) ou '' se o arquivo pode ser anexado como esse tipo. */
-  function erroAnexo(tipo, nome, bytes) {
-    if (tipo === 'video') return 'Vídeo não é aceito. Anexe fotos da área.';
-    if (!tipo) return 'Tipo de arquivo não aceito aqui (use KML/KMZ ou foto).';
-    if (tipo === 'kml' && bytes > MAX_KML_BYTES) return 'O KML/KMZ passa de 8 MB.';
-    if (tipo === 'proposta' && bytes > MAX_PROPOSTA_BYTES) return 'A planilha passa de 8 MB.';
-    if (bytes > MAX_ARQUIVO_BYTES) return 'O arquivo passa de 12 MB.';
-    return '';
-  }
-  /** Novo tamanho da foto: lado maior até 1600 px, sem ampliar. */
-  function dimensoesFoto(w, h, max) {
-    max = max || FOTO_MAX_LADO;
-    const lado = Math.max(w, h);
-    if (!(lado > max)) return { w, h };
-    const f = max / lado;
-    return { w: Math.max(1, Math.round(w * f)), h: Math.max(1, Math.round(h * f)) };
-  }
-  /** Nome do arquivo no pacote: anexo_01.kml, anexo_02.jpg… (só caracteres aceitos pelo recebedor). */
-  function nomeAnexoPacote(i, tipo, nomeOriginal, mime) {
-    const o = String(nomeOriginal || '').toLowerCase();
-    let ext = tipo === 'foto' ? 'jpg' : tipo === 'kml' ? (/\.kmz$/.test(o) ? 'kmz' : 'kml') : /\.csv$/.test(o) ? 'csv' : /\.xls$/.test(o) && !/\.xlsx$/.test(o) ? 'xls' : 'xlsx';
-    return 'anexo_' + (i < 9 ? '0' : '') + (i + 1) + '.' + ext;
-  }
-
-  /* ---------- nomes ---------- */
-  function sanitizeNome(s) {
-    return String(s == null ? '' : s).replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim();
-  }
-  const dois = (n) => (n < 10 ? '0' : '') + n;
-  const fmtDataCurta = (d) => dois(d.getDate()) + MESES[d.getMonth()] + String(d.getFullYear()).slice(-2); // 24nov26
-  const fmtHora = (d) => dois(d.getHours()) + dois(d.getMinutes()); // 1545
-
-  /** "Vendedor - Cliente - Fazenda - Município - 24nov26 1545" */
-  function nomeRelatorio(o) {
-    const partes = [o.cliente, o.fazenda, o.municipio].map(sanitizeNome).filter(Boolean);
-    const id = partes.length ? partes.join(' - ') : '(sem identificação)';
-    const vend = sanitizeNome(o.vendedor) || '(sem vendedor)';
-    const quando = fmtDataCurta(o.data) + ' ' + fmtHora(o.data);
-    let nome = vend + ' - ' + id + ' - ' + quando;
-    if (nome.length > 150) nome = vend + ' - ' + id.slice(0, 150 - vend.length - quando.length - 6) + ' - ' + quando;
-    return nome;
-  }
-
-  function gerarCodigoProvisorio(data, rand) {
-    const r = (rand || Math.random)();
-    const sufixo = Math.floor(r * Math.pow(36, 5)).toString(36).toUpperCase().padStart(5, '0');
-    return 'PRV-' + data.getFullYear() + dois(data.getMonth() + 1) + dois(data.getDate()) + '-' + sufixo;
-  }
-  function gerarId() {
-    if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
-    const h = () => Math.floor(Math.random() * 0x10000).toString(16).padStart(4, '0');
-    return h() + h() + '-' + h() + '-' + h() + '-' + h() + '-' + h() + h() + h();
-  }
-  function extPorMime(mime) {
-    const m = String(mime || '').toLowerCase();
-    if (m.indexOf('webm') >= 0) return 'webm';
-    if (m.indexOf('ogg') >= 0) return 'ogg';
-    if (m.indexOf('mp4') >= 0 || m.indexOf('aac') >= 0) return 'm4a';
-    if (m.indexOf('mpeg') >= 0) return 'mp3';
-    if (m.indexOf('wav') >= 0) return 'wav';
-    return 'bin';
-  }
-  /** Telefone digitado: deixa só números e os símbolos usuais. */
-  function limparTelefone(s) {
-    return String(s == null ? '' : s).replace(/[^\d()+\-\s.]/g, '').replace(/\s+/g, ' ').trim();
-  }
-
-  /* ---------- data real da visita (registros antigos lançados pelo escritório no app, até a 1.2.0) ---------- */
-  function dataHoraVisita(dataStr, horaStr) {
-    const md = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dataStr || ''));
-    if (!md) return null;
-    const mh = /^(\d{2}):(\d{2})$/.exec(String(horaStr || ''));
-    const semHora = !mh;
-    const d = new Date(+md[1], +md[2] - 1, +md[3], mh ? +mh[1] : 12, mh ? +mh[2] : 0, 0, 0);
-    if (isNaN(d.getTime()) || d.getFullYear() !== +md[1] || d.getMonth() !== +md[2] - 1 || d.getDate() !== +md[3]) return null;
-    return { iso: d.toISOString(), semHora: semHora, data: d };
-  }
-  const quandoDoRegistro = (r) => r.dataVisita || r.criadoEm;
-
-  /** Junta os campos TOCADOS de várias visitas do mesmo negócio, da mais antiga para a mais nova (mesmas regras do escritório). */
-  function mesclarCampos(registros) {
-    const ordenados = registros.slice().sort((a, b) => {
-      const ta = Date.parse(quandoDoRegistro(a)), tb = Date.parse(quandoDoRegistro(b));
-      return ta !== tb ? ta - tb : String(a.id).localeCompare(String(b.id));
-    });
-    const estado = {};
-    ordenados.forEach((r) => aplicarCampos(estado, r.campos, r.origem));
-    return estado;
-  }
-
-  /** Negócios conhecidos neste aparelho (pela ordem da última visita). */
-  function listaNegocios(registros) {
-    const mapa = {};
-    registros.slice().sort((a, b) => Date.parse(a.criadoEm) - Date.parse(b.criadoEm)).forEach((r) => {
-      const n = mapa[r.negocioId] || (mapa[r.negocioId] = { id: r.negocioId, cliente: '', fazenda: '', municipio: '', ultimaVisita: r.criadoEm, provisorio: String(r.negocioId).indexOf('PRV-') === 0 });
-      const ident = r.identificacao || {};
-      if (ident.cliente) n.cliente = ident.cliente;
-      if (ident.fazenda) n.fazenda = ident.fazenda;
-      if (ident.municipio) n.municipio = ident.municipio;
-      n.ultimaVisita = r.criadoEm;
-    });
-    return Object.keys(mapa).map((k) => mapa[k]).sort((a, b) => Date.parse(b.ultimaVisita) - Date.parse(a.ultimaVisita));
-  }
-  function rotuloNegocio(n) {
-    const partes = [n.cliente, n.fazenda].filter(Boolean).join(' — ');
-    const base = partes || '(identificar no escritório)';
-    return base + (n.municipio ? ' (' + n.municipio + ')' : '');
-  }
-
-  /* ---------- validação ----------
-   * d = { negocioSel ('NOVO' ou id), etapa (destino), entrando (a visita muda o negócio de etapa), texto { cliente… },
-   *       valores (efetivos: o que o negócio já tem + o que foi tocado agora), audios { chave: gravação }, anexos [{tipo}] }
-   * Obrigatórios por etapa: ver FORMS (item.obrig). Em Projetos, ao entrar na etapa: ao menos um KML/KMZ ou foto.
-   * Campo de voz vale com áudio gravado OU texto (digitado agora ou já existente). */
-  function validarRegistro(d) {
-    const erros = [];
-    const v = d.valores || {};
-    const audios = d.audios || {};
-    if (!d.negocioSel) { erros.push('Escolha o negócio.'); return erros; }
-    if (d.negocioSel === 'NOVO' && !(d.texto && d.texto.cliente && d.texto.cliente.trim())) erros.push('Digite o nome do cliente.');
-    const preenchido = (x) => (typeof x === 'string' ? x.trim() !== '' : Array.isArray(x) ? x.length > 0 : x !== undefined && x !== null && x !== '');
-    camposDoForm(d.etapa, v).forEach((c) => {
-      const def = c.def;
-      if (!c.item.obrig) return;
-      const ok = def.tipo === 'valor' ? typeof v[def.key] === 'number' && v[def.key] > 0
-        : def.tipo === 'voz' ? !!audios[def.key] || preenchido(v[def.key])
-          : preenchido(v[def.key]);
-      if (!ok) erros.push(def.tipo === 'voz' ? 'Grave ou digite: ' + def.rotulo + '.' : def.tipo === 'valor' ? 'Informe o ' + def.rotulo.toLowerCase().replace(/\s*\(r\$\)/, '') + ' (maior que zero).' : 'Preencha: ' + def.rotulo + '.');
-    });
-    Object.keys(v).forEach((k) => {
-      const def = campoPorChave(k);
-      if (def && def.tipo === 'valor' && v[k] !== undefined && v[k] !== null && !(typeof v[k] === 'number' && isFinite(v[k]) && v[k] >= 0)) erros.push('Valor inválido em ' + def.rotulo + '.');
-    });
-    const f = formDaEtapa(d.etapa);
-    if (f.anexosObrig && d.entrando !== false && !((d.anexos || []).some((a) => a.tipo === 'kml' || a.tipo === 'foto'))) erros.push('Anexe ao menos um KML/KMZ ou uma foto da área para a engenharia.');
-    return erros;
-  }
-
-  /* ---------- utilidades de exibição ---------- */
-  function fmtDur(seg) { const s = Math.max(0, Math.round(seg || 0)); return Math.floor(s / 60) + ':' + dois(s % 60); }
-  function fmtBytes(n) {
-    if (n < 1024) return n + ' B';
-    if (n < 1048576) return (n / 1024).toFixed(0) + ' KB';
-    return (n / 1048576).toFixed(1) + ' MB';
-  }
-  const mesmoVendedor = (a, b) => semAcento(String(a || '').replace(/\s+/g, ' ').trim()) === semAcento(String(b || '').replace(/\s+/g, ' ').trim()) && semAcento(a) !== '';
-  const hojeIso = (d) => { d = d || new Date(); return d.getFullYear() + '-' + dois(d.getMonth() + 1) + '-' + dois(d.getDate()); };
-  const ehNumero = (x) => typeof x === 'number' && isFinite(x);
-
-  /** 'vencida' (antes de hoje), 'hoje' ou '' (futura / sem data). */
-  function acaoVencida(data, hoje) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(data || ''))) return '';
-    const h = hoje || hojeIso();
-    return data < h ? 'vencida' : data === h ? 'hoje' : '';
-  }
-  function parseQuando(s) {
-    const t = Date.parse(String(s || '').trim().replace(' ', 'T'));
-    return isNaN(t) ? 0 : t;
-  }
-  const fmtDataBR = (s) => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(s || '')); return m ? m[3] + '/' + m[2] + '/' + m[1] : String(s || ''); };
-  const fmtQuando = (s) => { const m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?/.exec(String(s || '')); return m ? m[3] + '/' + m[2] + '/' + m[1] + (m[4] && String(s).length <= 16 ? ' ' + m[4] + ':' + m[5] : '') : String(s || ''); };
-  const fmtNum = (n, casas) => Number(n).toLocaleString('pt-BR', { minimumFractionDigits: casas || 0, maximumFractionDigits: casas === undefined ? 2 : casas });
-  const fmtReais = (n) => 'R$ ' + fmtNum(n, 2);
-  /** "R$ 6.162.000,00 · R$ 15.521,16/ha" — o valor do pivô sempre junto do custo por hectare ("R$/ha: sem área" quando o projeto não tem hectares). */
-  function valorComHa(valor, area) {
-    if (!ehNumero(valor) || valor <= 0) return '';
-    const ha = valorHa(valor, area);
-    return fmtReais(valor) + ' · ' + (ha ? fmtReais(ha) + '/ha' : 'R$/ha: sem área do projeto');
-  }
-
-  /** R$/ha do projeto: o impresso no PDF; senão valor ÷ área. null se não der para calcular. */
-  function valorPorHa(p) {
+  /** Custo por hectare do projeto: o valor lido do PDF; se faltar, valor total ÷ área. */
+  function rsPorHa(p) {
     if (!p) return null;
-    if (ehNumero(p.rs_ha) && p.rs_ha > 0) return p.rs_ha;
-    if (ehNumero(p.valor_total) && p.valor_total > 0 && ehNumero(p.area_ha) && p.area_ha > 0) return Math.round(p.valor_total / p.area_ha * 100) / 100;
+    if (ehNum(p.rs_ha) && Number(p.rs_ha) > 0) return Number(p.rs_ha);
+    if (ehNum(p.valor_total) && ehNum(p.area_ha) && Number(p.valor_total) > 0 && Number(p.area_ha) > 0) return Number(p.valor_total) / Number(p.area_ha);
     return null;
   }
-  const temValorProjeto = (p) => !!p && ehNumero(p.valor_total) && p.valor_total > 0;
-  const mapaLink = (gps) => (gps && ehNumero(Number(gps.lat)) && ehNumero(Number(gps.lng)) ? 'https://www.google.com/maps?q=' + Number(gps.lat).toFixed(6) + ',' + Number(gps.lng).toFixed(6) : '');
 
-  function rotuloEtapa(v) { const c = canonEtapa(v); const e = ETAPAS.find((x) => x.v === c); return e ? e.t : String(v || ''); }
-  const rotuloSlot = (k) => { const s = SLOTS_ENTREGA.find((x) => x.k === k); return s ? s.t : String(k || ''); };
+  /** "R$ 5.400.000 · R$ 30.000/ha" (o custo por hectare sempre acompanha o valor do projeto). */
+  function textoValorProjeto(p) {
+    if (!p || !ehNum(p.valor_total) || Number(p.valor_total) <= 0) return '';
+    var h = rsPorHa(p);
+    return fmtReais(p.valor_total) + (h ? ' · ' + fmtReais(h) + '/ha' : '');
+  }
 
-  /** Texto de um valor de campo para mostrar na ficha/histórico (somente leitura). */
-  function textoCampo(def, v, area) {
+  function quandoCurto(s) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}:\d{2}))?/.exec(String(s || ''));
+    return m ? m[3] + '/' + m[2] + (m[4] ? ' ' + m[4] : '') : String(s || '');
+  }
+  function quandoLongo(s) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}:\d{2}))?/.exec(String(s || ''));
+    return m ? m[3] + '/' + m[2] + '/' + m[1] + (m[4] ? ' ' + m[4] : '') : String(s || '');
+  }
+  function mesBR(s) { var m = /^(\d{4})-(\d{2})$/.exec(String(s || '')); return m ? MESES[+m[2] - 1] + '/' + m[1] : String(s || ''); }
+  function dataBR(s) { var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || '')); return m ? m[3] + '/' + m[2] + '/' + m[1] : String(s || ''); }
+  function estrelas(n) { n = Math.max(0, Math.min(5, Number(n) || 0)); return '★★★★★'.slice(0, n) + '☆☆☆☆☆'.slice(0, 5 - n); }
+
+  function rotuloOpcao(def, v) {
+    var o = (def.opcoes || []).filter(function (x) { return x.v === v; })[0];
+    return o ? o.t : String(v);
+  }
+
+  /** Valor de um campo, pronto para ler na tela. */
+  function textoCampo(def, v) {
     if (v === undefined || v === null || v === '') return '';
-    if (def.tipo === 'estrelas') return '★ ' + v;
-    if (def.tipo === 'sim_nao') return /^s/i.test(String(v)) ? 'Sim' : 'Não';
-    if (def.tipo === 'mes') { const m = /^(\d{4})-(\d{2})/.exec(String(v)); return m ? m[2] + '/' + m[1] : String(v); }
-    if (def.tipo === 'data') return fmtDataBR(v);
-    if (def.tipo === 'multi') return Array.isArray(v) ? v.join(', ') : String(v);
-    if (def.tipo === 'valor') return ehNumero(v) ? (area !== undefined ? valorComHa(v, area) : fmtReais(v)) : String(v);
-    if (def.key === 'etapa') return rotuloEtapa(v);
-    if (def.tipo === 'opcoes') { const o = (def.opcoes || []).find((x) => x.v === v); return o ? o.t : String(v); }
-    return String(v);
-  }
-
-  /** Situação da visita para o vendedor: o que está no escritório manda; sem isso, o estado do envio. */
-  function statusVisita(reg, sv) {
-    if (sv) {
-      if (sv.status === 'Liberada') return { codigo: 'liberada', texto: 'Liberada ✓', tom: 'ok' };
-      if (sv.status === 'Rejeitada') return { codigo: 'rejeitada', texto: 'Rejeitada', tom: 'erro' };
-      return { codigo: 'pendente', texto: 'Pendente no escritório', tom: 'atencao' };
+    switch (def.tipo) {
+      case 'opcoes': return rotuloOpcao(def, v);
+      case 'multi': return String(v).split(/\s*;\s*/).map(function (x) { return rotuloOpcao(def, x); }).join(', ');
+      case 'estrelas': return estrelas(v) + ' (' + v + '/5)';
+      case 'mes': return mesBR(v);
+      case 'data': return dataBR(v);
+      case 'numero': return fmtNum(v, Number(v) % 1 ? 1 : 0);
+      case 'valor': return ehNum(v) ? fmtReais(v, Number(v) % 1 ? 2 : 0) : String(v);
+      case 'sim_nao': return simNao(v) || String(v);
+      default: return String(v);
     }
-    if (reg && reg.status === 'enviado') return { codigo: 'processando', texto: 'Enviada — aguardando o escritório', tom: 'atencao' };
-    if (reg && reg.status === 'enviando') return { codigo: 'enviando', texto: 'Enviando…', tom: 'atencao' };
-    return { codigo: 'aguardando_envio', texto: 'Aguardando envio', tom: 'atencao' };
   }
-  const podeExcluirRegistro = (reg) => !!reg && reg.status === 'pendente';
 
-  /** Áudio/PDF/anexos só saem do aparelho depois de: enviado + Liberada + o texto de CADA áudio já voltou (+ PDF copiado; anexos sem pendência de conferência). */
-  function podeLimparArquivos(reg, sv) {
-    if (!reg || !sv || reg.limpo) return false;
-    if (reg.status !== 'enviado' || sv.status !== 'Liberada') return false;
-    const chaves = Object.keys(reg.audios || {});
-    const nAnexos = Array.isArray(reg.anexos) ? reg.anexos.length : 0;
-    if (!chaves.length && !reg.pdf && !nAnexos) return false;
-    const temTexto = (v) => (typeof v === 'string' ? v.trim() !== '' : v !== undefined && v !== null && v !== '');
-    const textosOk = chaves.every((k) => { const def = campoPorChave(k); return def && def.grupo === 'ident' ? temTexto(sv[k]) : temTexto((sv.campos || {})[k]); });
-    if (!textosOk) return false;
-    if (reg.pdf && !sv.pdf_ok) return false;
-    if (nAnexos && sv.a_conferir) return false;
-    return true;
+  /** 'sim' / 'Sim' / 'nao' / 'Não' → 'Sim' | 'Não' ('' quando não dá para saber). */
+  function simNao(v) { var t = String(v == null ? '' : v).trim(); return /^s/i.test(t) ? 'Sim' : /^n/i.test(t) ? 'Não' : ''; }
+
+  /** Número no padrão brasileiro: "1.234.567,89", "R$ 85.000", 85000. null quando não dá para entender. (Igual ao do servidor.) */
+  function parseNumeroBR(v) {
+    if (typeof v === 'number') return isFinite(v) ? v : null;
+    var s = String(v == null ? '' : v).replace(/^R\$\s*/i, '').replace(/\s+/g, '');
+    if (s === '' || /[^0-9.,\-]/.test(s)) return null;
+    if (s.indexOf(',') >= 0) s = s.replace(/\./g, '').replace(',', '.');
+    else if (/^-?\d{1,3}(\.\d{3})+$/.test(s)) s = s.replace(/\./g, '');
+    var n = Number(s);
+    return isFinite(n) ? n : null;
+  }
+
+  /** "R$ 5.800.000 · R$ 19.333/ha": o custo por hectare acompanha todo valor de projeto/negócio quando a área do projeto é conhecida. */
+  function textoValorHa(v, area) {
+    if (!ehNum(v) || v === '') return '';
+    var base = fmtReais(v, Number(v) % 1 ? 2 : 0);
+    return ehNum(area) && Number(area) > 0 ? base + ' · ' + fmtReais(Number(v) / Number(area)) + '/ha' : base;
+  }
+  /** Como textoCampo, mas com o R$/ha nos campos de valor. */
+  function textoCampoHa(def, v, area) { return def.tipo === 'valor' ? textoValorHa(v, area) : textoCampo(def, v); }
+
+  function semAcento(s) { return String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase(); }
+
+  function textoBusca(v) {
+    return semAcento([v.cliente, v.fazenda, v.municipio, v.vendedor, v.telefone, v.negocio, v.campos && v.campos.assunto, v.campos && v.campos.observacoes, v.campos && v.campos.concorrente_nome].join(' '));
+  }
+
+  /** Filtros da lista. status: '' (todas) | Pendente | Liberada | Rejeitada. */
+  function filtrar(visitas, f) {
+    f = f || {};
+    var termos = semAcento(f.busca || '').split(/\s+/).filter(Boolean);
+    return visitas.filter(function (v) {
+      if (f.status && v.status !== f.status) return false;
+      if (f.vendedor && v.vendedor !== f.vendedor) return false;
+      if (!termos.length) return true;
+      var t = textoBusca(v);
+      return termos.every(function (x) { return t.indexOf(x) >= 0; });
+    });
+  }
+
+  function contarStatus(visitas) {
+    var c = { Pendente: 0, Liberada: 0, Rejeitada: 0 };
+    visitas.forEach(function (v) { if (c[v.status] !== undefined) c[v.status]++; });
+    return c;
+  }
+
+  /** Visitas pendentes cujo id não está entre os já vistos (lista de ids de qualquer situação). */
+  function novasPendentes(idsAntes, visitas) {
+    var antes = {};
+    (idsAntes || []).forEach(function (i) { antes[i] = true; });
+    return visitas.filter(function (v) { return v.status === 'Pendente' && !antes[v.id]; });
+  }
+
+  function idsPendentes(visitas) { return visitas.filter(function (v) { return v.status === 'Pendente'; }).map(function (v) { return v.id; }); }
+
+  /** Troca, na lista, as visitas que voltaram atualizadas do servidor (pelo id), mantendo a posição. */
+  function mesclar(lista, atualizadas) {
+    var por = {};
+    atualizadas.forEach(function (v) { por[v.id] = v; });
+    return lista.map(function (v) { return por[v.id] || v; });
+  }
+  function remover(lista, ids) { var s = {}; ids.forEach(function (i) { s[i] = true; }); return lista.filter(function (v) { return !s[v.id]; }); }
+
+  /** Agrupa os ids pela situação anterior: serve para o "Desfazer" de ações em lote. */
+  function agruparPorStatus(lista, ids) {
+    var por = {};
+    lista.forEach(function (v) { por[v.id] = v.status; });
+    var g = {};
+    ids.forEach(function (i) { var s = por[i]; if (s) (g[s] = g[s] || []).push(i); });
+    return g;
+  }
+
+  function dividir(ids, n) { var o = []; for (var i = 0; i < ids.length; i += n) o.push(ids.slice(i, i + n)); return o; }
+
+  /* ---------- formulário de edição ---------- */
+
+  /** Valor atual de um campo como o formulário o usa (texto; multi vira lista). */
+  function valorInicial(def, v) {
+    var x = v.campos ? v.campos[def.key] : undefined;
+    if (def.tipo === 'multi') return x ? String(x).split(/\s*;\s*/).filter(Boolean) : [];
+    if (x === undefined || x === null || x === '') return '';
+    if (def.tipo === 'valor') return ehNum(x) ? fmtNum(x, Number(x) % 1 ? 2 : 0) : String(x);
+    if (def.tipo === 'sim_nao') return simNao(x);
+    return String(x);
+  }
+
+  function igualValor(a, b) {
+    if (Array.isArray(a) || Array.isArray(b)) return [].concat(a || []).join('; ') === [].concat(b || []).join('; ');
+    return String(a == null ? '' : a).trim() === String(b == null ? '' : b).trim();
+  }
+  /** Igualdade que entende o tipo: valores em R$ comparam como número ("5.800.000" = "5800000,00"). */
+  function igualPorTipo(def, a, b) {
+    if (def && (def.tipo === 'valor' || def.tipo === 'numero')) {
+      var x = parseNumeroBR(a), y = parseNumeroBR(b);
+      if (x !== null && y !== null) return x === y;
+    }
+    return igualValor(a, b);
+  }
+
+  /** Só o que mudou: { campo: novoValor }. Identificação sai de visita[key]; os demais, de visita.campos[key]. */
+  function alteracoes(defs, ident, visita, form) {
+    var out = {};
+    ident.forEach(function (d) {
+      if (form[d.key] === undefined) return;
+      if (!igualValor(visita[d.key], form[d.key])) out[d.key] = String(form[d.key]).trim();
+    });
+    defs.forEach(function (d) {
+      if (form[d.key] === undefined) return;
+      if (!igualPorTipo(d, valorInicial(d, visita), form[d.key])) out[d.key] = form[d.key];
+    });
+    return out;
   }
 
   /**
-   * Negócios do aparelho = os que o escritório mandou (carteira) + os criados/atualizados aqui que o escritório ainda não devolveu.
-   * Visita com id provisório (PRV-…) já ligada a outro negócio no escritório entra no negócio oficial.
-   * "campos" = o que o escritório tem + o que foi registrado aqui e ainda não voltou da planilha (mesmas regras de etapa/situação do escritório).
+   * Editar o negócio inteiro: só o que mudou. Devolve { ident:{}, campos:{}, brancos:[rótulos] }.
+   * Campo que tinha valor e ficou vazio vai como null ("apagar"). Identificação não pode ficar em branco (vai em "brancos").
    */
-  function unirNegocios(registros, srvNegocios, srvVisitas) {
-    const sv = {}, alias = {}, srvPorId = {}, itens = {};
-    (srvVisitas || []).forEach((v) => { sv[v.id] = v; if (v.negocio_app && v.negocio && v.negocio_app !== v.negocio) alias[v.negocio_app] = v.negocio; });
-    (srvNegocios || []).forEach((n) => { srvPorId[n.id] = n; });
-    (srvNegocios || []).forEach((n) => {
-      itens[n.id] = { id: n.id, cliente: n.cliente || '', fazenda: n.fazenda || '', municipio: n.municipio || '', telefone: n.telefone || '', gps: n.gps || null,
-        campos: Object.assign({}, n.campos || {}), projeto: n.projeto || null, entrega: n.entrega || null, solicitadoEm: n.solicitado_em || '',
-        historico: n.historico || [], nVisitas: n.n_visitas || 0, primeira: n.primeira || '', ultima: n.ultima || '',
-        srv: true, provisorio: false, regs: [], ultimaMs: parseQuando(n.ultima) };
+  function alteracoesNegocio(defs, ident, n, form) {
+    var out = { ident: {}, campos: {}, brancos: [] };
+    ident.forEach(function (d) {
+      if (form[d.key] === undefined) return;
+      var novo = String(form[d.key]).replace(/\s+/g, ' ').trim(), antes = String(n[d.key] == null ? '' : n[d.key]).trim();
+      if (novo === antes) return;
+      if (novo === '') { out.brancos.push(d.rotulo); return; }
+      out.ident[d.key] = novo;
     });
-    registros.slice().sort((a, b) => Date.parse(a.criadoEm) - Date.parse(b.criadoEm)).forEach((r) => {
-      const id = alias[r.negocioId] && srvPorId[alias[r.negocioId]] ? alias[r.negocioId] : r.negocioId;
-      const it = itens[id] || (itens[id] = { id, cliente: '', fazenda: '', municipio: '', telefone: '', gps: null, campos: {}, projeto: null, entrega: null, solicitadoEm: '', historico: [], nVisitas: 0, primeira: '', ultima: '',
-        srv: false, provisorio: String(id).indexOf('PRV-') === 0, regs: [], ultimaMs: 0 });
-      it.regs.push(r);
-      if (!it.srv) {
-        const ident = r.identificacao || {};
-        ['cliente', 'fazenda', 'municipio', 'telefone'].forEach((k) => { if (ident[k]) it[k] = ident[k]; });
-        if (r.gps && !it.gps) it.gps = { lat: r.gps.lat, lng: r.gps.lng, prec: r.gps.acuraciaM === undefined ? null : r.gps.acuraciaM };
-      }
-      it.ultimaMs = Math.max(it.ultimaMs, Date.parse(r.criadoEm) || 0);
+    defs.forEach(function (d) {
+      if (d.leitura || form[d.key] === undefined) return;
+      var antes = valorInicial(d, n), novo = form[d.key];
+      if (igualPorTipo(d, antes, novo)) return;
+      var vazio = Array.isArray(novo) ? novo.length === 0 : String(novo).trim() === '';
+      out.campos[d.key] = vazio ? null : (Array.isArray(novo) ? novo : String(novo).trim());
     });
-    Object.keys(itens).forEach((id) => {
-      const it = itens[id];
-      const aplicar = it.srv ? it.regs.filter((r) => !sv[r.id]) : it.regs; // o que a planilha já refletiu não se aplica de novo
-      aplicar.slice().sort((a, b) => Date.parse(quandoDoRegistro(a)) - Date.parse(quandoDoRegistro(b))).forEach((r) => {
-        aplicarCampos(it.campos, r.campos, r.origem);
-        const tel = r.identificacao && r.identificacao.telefone;
-        if (tel) it.telefone = tel;
-      });
-      if (it.campos.etapa) it.campos.etapa = canonEtapa(it.campos.etapa);
-      it.naoLiberadas = it.regs.filter((r) => !sv[r.id] || sv[r.id].status !== 'Liberada');
-    });
-    return Object.keys(itens).map((k) => itens[k]).sort((a, b) => b.ultimaMs - a.ultimaMs);
-  }
-
-  /** Busca (cliente, fazenda, município, telefone) + filtros de município, etapa e "ação vencida ou de hoje". */
-  function filtrarNegocios(lista, f, hoje) {
-    f = f || {};
-    const termos = semAcento(f.busca || '').split(/\s+/).filter(Boolean);
-    return lista.filter((n) => {
-      if (f.municipio && semAcento(n.municipio) !== semAcento(f.municipio)) return false;
-      if (f.etapa && etapaDe(n) !== canonEtapa(f.etapa)) return false;
-      if (f.vencidas && !acaoVencida((n.campos || {}).proxima_acao_data, hoje)) return false;
-      if (termos.length) {
-        const palha = semAcento([n.cliente, n.fazenda, n.municipio, n.telefone, String(n.telefone || '').replace(/\D/g, '')].join(' '));
-        if (!termos.every((t) => palha.indexOf(t) >= 0)) return false;
-      }
-      return true;
-    });
-  }
-  const municipiosDisponiveis = (lista) => {
-    const m = {};
-    lista.forEach((n) => { if (n.municipio) m[semAcento(n.municipio)] = n.municipio; });
-    return Object.keys(m).sort().map((k) => m[k]);
-  };
-  /** Etapas que existem na lista, na ordem do funil; etapas desconhecidas entram no fim. */
-  const etapasDisponiveis = (lista) => {
-    const usadas = {};
-    lista.forEach((n) => { const e = etapaDe(n); if (e) usadas[e] = true; });
-    const conhecidas = ETAPAS.filter((e) => usadas[e.v]).map((e) => ({ v: e.v, t: e.t }));
-    const extras = Object.keys(usadas).filter((v) => !ETAPA_NOMES.includes(v)).sort().map((v) => ({ v, t: v }));
-    return conhecidas.concat(extras);
-  };
-  /** Ações com data vencida ou de hoje: as vencidas primeiro, da mais antiga para a mais nova. Só negócios em andamento (não Fechamento/Perdidos/Arquivado). */
-  const ETAPAS_ABERTAS = ['Prospecção', 'Oportunidade Mapeada', 'Projetos', 'Apresentação', 'Negociação'];
-  const acoesVencidas = (lista, hoje) => lista
-    .filter((n) => { const e = etapaDe(n); return !e || ETAPAS_ABERTAS.includes(e) || !ETAPA_NOMES.includes(e); })
-    .map((n) => ({ n, estado: acaoVencida((n.campos || {}).proxima_acao_data, hoje) }))
-    .filter((x) => x.estado)
-    .sort((a, b) => String(a.n.campos.proxima_acao_data).localeCompare(String(b.n.campos.proxima_acao_data)));
-
-  /* ---------- funil: contagens, listas de cada etapa e ações possíveis ---------- */
-  /** { 'Prospecção': 3, …, '': negócios sem etapa ou com etapa que o app não conhece } */
-  function contagemPorEtapa(lista) {
-    const c = { '': 0 };
-    ETAPA_NOMES.forEach((e) => { c[e] = 0; });
-    lista.forEach((n) => { const e = etapaDe(n); if (ETAPA_NOMES.includes(e)) c[e]++; else c['']++; });
-    return c;
-  }
-  const negociosDaEtapa = (lista, etapa) => lista.filter((n) => etapaDe(n) === etapa);
-  const negociosSemEtapa = (lista) => lista.filter((n) => !ETAPA_NOMES.includes(etapaDe(n)));
-  /** Em Projetos: quem espera a engenharia e quem já tem o projeto pronto. */
-  function subListasProjetos(lista) {
-    const todos = negociosDaEtapa(lista, ETAPA_PROJETOS);
-    return { aguardando: todos.filter((n) => !projetoPronto(n)), pronto: todos.filter(projetoPronto) };
-  }
-  /** Listas "de onde vem" a etapa de destino: [{ titulo, de, itens, ocultos }]. Apresentação só aceita Projeto Pronto (os outros ficam em "ocultos"). */
-  function origensDaEtapa(lista, destino) {
-    const out = [];
-    if (destino === 'Arquivado') {
-      const itens = lista.filter((n) => SAIDAS[etapaDe(n)] && SAIDAS[etapaDe(n)].includes('Arquivado'));
-      out.push({ titulo: 'Arquivar negócio', de: 'várias', itens, ocultos: 0 });
-      return out;
-    }
-    ETAPA_NOMES.forEach((de) => {
-      if (de === 'Arquivado' || !SAIDAS[de].includes(destino)) return;
-      let itens = negociosDaEtapa(lista, de), ocultos = 0;
-      if (de === ETAPA_PROJETOS && destino === 'Apresentação') { const t = itens.length; itens = itens.filter(projetoPronto); ocultos = t - itens.length; }
-      out.push({ titulo: TITULO_ORIGEM[destino + '|' + de] || 'De ' + de, de, itens, ocultos });
-    });
-    const arq = negociosDaEtapa(lista, 'Arquivado').filter(() => SAIDAS.Arquivado.includes(destino));
-    if (SAIDAS.Arquivado.includes(destino)) out.push({ titulo: 'Reativar de Arquivados', de: 'Arquivado', itens: arq, ocultos: 0 });
     return out;
   }
-  /** Destinos possíveis a partir da etapa do negócio (para os botões da ficha). Projetos só avança para Apresentação com o projeto pronto. */
-  function destinosDoNegocio(n) {
-    const e = etapaDe(n);
-    return (SAIDAS[e] || []).filter((d) => !(e === ETAPA_PROJETOS && d === 'Apresentação' && !projetoPronto(n)));
-  }
-  /** "Atualizar em X" / "Avançar para X" / "Reativar em X"… */
-  function rotuloAcao(atual, destino, novo) {
-    if (novo) return 'Novo negócio em Prospecção';
-    if (atual === destino) return 'Atualizar em ' + destino;
-    if (atual === 'Arquivado') return 'Reativar em ' + destino;
-    if (destino === 'Arquivado') return 'Arquivar';
-    if (destino === 'Perdidos') return 'Marcar como perdido';
-    if (destino === 'Fechamento') return 'Fechar o negócio';
-    return 'Avançar para ' + destino;
+
+  /** Confere a edição do negócio antes de enviar (o servidor confere de novo). Devolve a mensagem do primeiro problema ou ''. */
+  function erroEdicaoNegocio(alt, n, defs, motivosPorEtapa) {
+    if (alt.brancos.length) return 'Não dá para deixar em branco: ' + alt.brancos.join(', ') + '. Troque por outro valor.';
+    var porKey = {};
+    defs.forEach(function (d) { porKey[d.key] = d; });
+    var chaves = Object.keys(alt.campos);
+    for (var i = 0; i < chaves.length; i++) {
+      var k = chaves[i], d = porKey[k], v = alt.campos[k];
+      if (!d) return 'Campo não editável: ' + k + '.';
+      if (v === null) { if (k === 'etapa') return 'Etapa do funil: não pode ficar em branco.'; continue; }
+      if (d.tipo === 'valor' || d.tipo === 'numero') {
+        var num = parseNumeroBR(v);
+        if (num === null || num < 0) return d.rotulo + ': número inválido.';
+      }
+    }
+    if ('etapa' in alt.campos || 'motivo' in alt.campos) {
+      var c = n.campos || {};
+      var etapa = 'etapa' in alt.campos ? alt.campos.etapa : c.etapa;
+      var motivo = 'motivo' in alt.campos ? alt.campos.motivo : c.motivo;
+      if (etapa === 'Perdidos' && !motivo) return 'Perdidos: escolha o motivo da perda.';
+      var ok = motivosDaEtapa(motivosPorEtapa, etapa);
+      if (ok && motivo && ok.indexOf(motivo) < 0) return 'O motivo escolhido não combina com a etapa.';
+    }
+    return '';
   }
 
-  /** Arquivos que o negócio tem para baixar e ainda não estão no aparelho (ou mudaram de versão). guardados = { 'idNegocio/slot': { id } }. */
-  function entregaPendente(n, guardados) {
-    guardados = guardados || {};
-    return itensEntrega(n).filter((i) => { const g = guardados[n.id + '/' + i.slot]; return !g || g.id !== i.id; });
-  }
-  const chaveEntrega = (negocioId, slot) => negocioId + '/' + slot;
-  /** Projeto pronto, em Apresentação ou em Negociação: o vendedor vai precisar dos arquivos sem sinal → baixa sozinho. */
-  const baixaAutomatica = (n) => ['Apresentação', 'Negociação'].includes(etapaDe(n)) || projetoPronto(n);
+  /* ---------- configuração (endereço do servidor + código) ---------- */
 
-  /* ---------- avisos de alteração (escritório/administrador) com "Ciente" ---------- */
-  const ROTULO_ACAO_AVISO = {
-    'editou visita': 'editou uma visita', 'lançou visita': 'lançou uma visita em seu nome', 'anexou PDF': 'anexou o PDF do projeto',
-    'rejeitou visita': 'rejeitou uma visita', 'excluiu visita': 'excluiu uma visita', 'corrigiu identificação': 'corrigiu a identificação do negócio',
-  };
-  function avisosPendentes(avisos, vistos) {
-    vistos = vistos || {};
-    return (Array.isArray(avisos) ? avisos : []).filter((a) => a && a.id && !vistos[a.id]).sort((a, b) => (Date.parse(b.quando) || 0) - (Date.parse(a.quando) || 0));
+  function urlHttps(u) {
+    u = String(u || '').trim();
+    return /^https:\/\/[^\s"'<>]{4,600}$/.test(u) ? u : '';
   }
-  function avisosDoNegocio(avisos, n) {
-    if (!n) return [];
-    const ids = {};
-    ids[n.id] = true;
-    (n.regs || []).forEach((r) => { if (r.negocioId) ids[r.negocioId] = true; });
-    return avisos.filter((a) => ids[a.negocio] || (Array.isArray(a.ids) && a.ids.some((i) => ids[i])));
+  function urlServidorValida(u) {
+    u = urlHttps(u);
+    return /^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(u) ? u : '';
   }
-  function quandoAviso(iso) {
-    const d = new Date(iso);
-    if (isNaN(d.getTime())) return '';
-    return dois(d.getDate()) + '/' + dois(d.getMonth() + 1) + '/' + d.getFullYear() + ' ' + dois(d.getHours()) + ':' + dois(d.getMinutes());
+  function codigoNormal(c) { return String(c || '').replace(/\s+/g, '').toUpperCase(); }
+
+  function b64urlDe(bytes) {
+    var s = '';
+    for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   }
-  function textoAviso(a) {
-    const quem = a && a.por === 'Administrador' ? 'O administrador' : 'O escritório';
-    const acao = ROTULO_ACAO_AVISO[a && a.acao] || String((a && a.acao) || 'alterou o negócio');
-    return { titulo: quem + ' ' + acao, quando: quandoAviso(a && a.quando), detalhe: String((a && a.resumo) || '') };
+  function b64urlPara(t) {
+    t = String(t).replace(/-/g, '+').replace(/_/g, '/');
+    while (t.length % 4) t += '=';
+    var bin = atob(t), b = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i);
+    return b;
+  }
+  function codificarCfg(cfg) { return b64urlDe(new TextEncoder().encode(JSON.stringify({ u: cfg.u || '', c: cfg.c || '', b: cfg.b || '', o: cfg.o || '' }))); }
+
+  /** "#cfg=..." → { u, c, b } válido, ou null. */
+  function lerCfgDoHash(hash) {
+    var m = /(?:^#|&)cfg=([A-Za-z0-9_-]+)/.exec(String(hash || ''));
+    if (!m) return null;
+    try {
+      var j = JSON.parse(new TextDecoder().decode(b64urlPara(m[1])));
+      var u = urlServidorValida(j.u), c = codigoNormal(j.c);
+      if (!u || !/^[A-Z0-9]{6,32}$/.test(c)) return null;
+      return { u: u, c: c, b: urlHttps(j.b), o: nomeOperador(j.o) };
+    } catch (e) { return null; }
+  }
+
+
+  /* ---------- identidade do servidor, operador e perfil ---------- */
+
+  var APP_SERVIDOR = 'crm-administrador';
+  var SERVIDOR_MINIMO = '1.2.0';
+
+  /** '1.10.0' < '1.2.0'? Compara número a número. */
+  function versaoMenor(v, min) {
+    var a = String(v || '').split('.').map(Number), b = String(min || '').split('.').map(Number);
+    for (var i = 0; i < 3; i++) { var x = a[i] || 0, y = b[i] || 0; if (x !== y) return x < y; }
+    return false;
+  }
+  var PERFIS = { administrador: 'Administrador', escritorio: 'Escritório' };
+
+  /** Nome de quem opera (vai para o registro de alterações): 2 a 40 caracteres, sem controles. */
+  function nomeOperador(s) {
+    s = String(s == null ? '' : s).replace(/[\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
+    return s.length >= 2 ? s : '';
+  }
+
+  /**
+   * Confere se a resposta veio mesmo do servidor do administrador/escritório (e não, por exemplo, do BI colado no lugar).
+   * Devolve { ok:true } ou { ok:false, msg }.
+   */
+  function verificarServidor(r) {
+    if (!r || r.ok !== true) return { ok: false, msg: (r && r.msg) || 'Não consegui entrar.' };
+    if (r.app === APP_SERVIDOR && !versaoMenor(r.admin, SERVIDOR_MINIMO)) return { ok: true };
+    if (r.admin) return { ok: false, msg: 'O servidor está na versão ' + r.admin + ' e este app precisa da ' + SERVIDOR_MINIMO + ' ou mais nova. Atualize o código do Apps Script e crie uma nova versão da implantação.' };
+    return { ok: false, msg: 'Esse endereço respondeu, mas não é o do servidor do Administrador/Escritório. Confira se o endereço do BI não foi colado no campo do servidor.' };
+  }
+
+  /** Endereços do servidor e do BI não podem ser o mesmo. Devolve a mensagem de erro ou ''. */
+  function erroEnderecos(servidor, bi) {
+    if (bi && !urlHttps(bi)) return 'O endereço do BI deve começar com https://.';
+    if (bi && servidor && semQuery(bi) === semQuery(servidor)) return 'O endereço do BI é igual ao do servidor. Cada um tem o seu endereço.';
+    return '';
+  }
+  function semQuery(u) { return String(u || '').split(/[?#]/)[0].replace(/\/+$/, ''); }
+
+  /* ---------- negócios ---------- */
+
+  function textoBuscaNegocio(n) { return semAcento([n.rotulo, n.cliente, n.fazenda, n.municipio, n.vendedor, n.id, n.proxima_acao].join(' ')); }
+
+  /** Filtros da lista de negócios: busca (todas as palavras), vendedor (dono) e etapa ('' = todas; '__sem__' = sem etapa). */
+  function filtrarNegocios(lista, f) {
+    f = f || {};
+    var termos = semAcento(f.busca || '').split(/\s+/).filter(Boolean);
+    return lista.filter(function (n) {
+      if (f.vendedor && n.vendedor !== f.vendedor) return false;
+      if (f.etapa === '__sem__' ? !!n.etapa : (f.etapa && n.etapa !== f.etapa)) return false;
+      if (!termos.length) return true;
+      var t = textoBuscaNegocio(n);
+      return termos.every(function (x) { return t.indexOf(x) >= 0; });
+    });
+  }
+
+  function rotuloEtapa(defs, etapa) {
+    var d = (defs || []).filter(function (x) { return x.key === 'etapa'; })[0];
+    return etapa ? (d ? rotuloOpcao(d, etapa) : String(etapa)) : 'Sem etapa';
+  }
+
+  /** Motivos aceitos para a etapa (lista de valores) ou null quando a etapa não restringe o motivo. */
+  function motivosDaEtapa(motivosPorEtapa, etapa) {
+    var l = motivosPorEtapa && motivosPorEtapa[etapa];
+    return Array.isArray(l) ? l : null;
+  }
+
+  /** Etapas na ordem oficial do funil (as que o servidor mandou em defs.etapas); as desconhecidas vão para o fim. */
+  function ordenarEtapas(etapas, oficiais) {
+    var pos = {};
+    (oficiais || []).forEach(function (e, i) { pos[e] = i; });
+    return (etapas || []).slice().sort(function (a, b) {
+      var x = pos[a] === undefined ? 999 : pos[a], y = pos[b] === undefined ? 999 : pos[b];
+      return x !== y ? x - y : String(a).localeCompare(String(b));
+    });
+  }
+
+  /** Vendedores que podem receber negócios: só os ativos, em ordem alfabética (sem o dono atual quando 'excluir' vier). */
+  function destinosTroca(equipe, excluir) {
+    return (equipe || []).filter(function (e) { return e.ativo && e.nome !== excluir; })
+      .sort(function (a, b) { return String(a.nome).localeCompare(String(b.nome)); });
+  }
+
+  /** Junta as respostas de vários blocos de "trocar_vendedor" (a lista é enviada de 50 em 50). */
+  function somarTroca(a, b) {
+    if (!a) return b;
+    function un(x, y) { var m = {}; return (x || []).concat(y || []).filter(function (i) { if (m[i]) return false; m[i] = true; return true; }); }
+    return { ok: true, para: b.para || a.para, trocados: un(a.trocados, b.trocados), ja_eram: un(a.ja_eram, b.ja_eram), nao_encontrados: un(a.nao_encontrados, b.nao_encontrados),
+      nao_confirmados: un(a.nao_confirmados, b.nao_confirmados), sem_acesso: !!(a.sem_acesso || b.sem_acesso), aviso: a.aviso || b.aviso || '' };
+  }
+
+  /** O que dizer ao administrador depois de trocar o vendedor: { tom: 'ok'|'aviso', titulo, linhas[] }. */
+  function resumoTroca(r, para) {
+    var n = (r.trocados || []).length, linhas = [], tom = 'ok';
+    var neg = function (k) { return k === 1 ? '1 negócio' : k + ' negócios'; };
+    var nome = r.para || para;
+    var titulo = n ? neg(n) + (n === 1 ? ' passou' : ' passaram') + ' para ' + nome + '.' : 'Nada foi trocado.';
+    if (n) linhas.push('Na próxima rodada do Processador (até 10 min) ' + (n === 1 ? 'o negócio sai' : 'os negócios saem') + ' do celular do antigo dono e entra' + (n === 1 ? '' : 'm') + ' no de ' + nome + ' (o celular busca a cada 5 min). Os dois recebem um aviso.');
+    if ((r.ja_eram || []).length) linhas.push(neg(r.ja_eram.length) + (r.ja_eram.length === 1 ? ' já era' : ' já eram') + ' de ' + nome + '.');
+    if ((r.nao_encontrados || []).length) { tom = 'aviso'; linhas.push(neg(r.nao_encontrados.length) + (r.nao_encontrados.length === 1 ? ' não está' : ' não estão') + ' na aba Carteira (ainda sem visita liberada?) e ficou de fora.'); }
+    if ((r.nao_confirmados || []).length) { tom = 'aviso'; linhas.push(neg(r.nao_confirmados.length) + ' não deu para confirmar, porque o Processador estava gravando a Carteira ao mesmo tempo. Tente de novo.'); }
+    if (r.sem_acesso) { tom = 'aviso'; linhas.push(nome + ' ainda não tem código de acesso (aba Vendedores): só verá os negócios depois de receber um.'); }
+    if (!n && tom === 'ok' && !(r.ja_eram || []).length) tom = 'aviso';
+    return { tom: tom, titulo: titulo, linhas: linhas };
+  }
+
+  /** Campos que o formulário mostra: os atuais e, dos antigos (legado), só os que ainda têm valor. */
+  function camposVisiveis(defs, visita) {
+    return defs.filter(function (d) { return !d.legado || valorInicial(d, visita) !== ''; });
+  }
+
+  /* ---------- lançamento de visita ---------- */
+
+  function hojeISO(d) {
+    d = d || new Date();
+    function dois(n) { return (n < 10 ? '0' : '') + n; }
+    return d.getFullYear() + '-' + dois(d.getMonth() + 1) + '-' + dois(d.getDate());
+  }
+
+  /** Data AAAA-MM-DD existente e não posterior a amanhã (tolera o fuso). */
+  function dataValida(s, hoje) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || ''));
+    if (!m) return false;
+    var d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
+    if (d.getUTCFullYear() !== +m[1] || d.getUTCMonth() !== +m[2] - 1 || d.getUTCDate() !== +m[3]) return false;
+    var h = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(hoje || hojeISO()));
+    var limite = h ? Date.UTC(+h[1], +h[2] - 1, +h[3]) + 86400000 : Infinity;
+    return d.getTime() <= limite;
+  }
+
+  /**
+   * form: { vendedor, negocio ('NOVO' | id), data, hora, ident{cliente,fazenda,municipio,telefone}, campos{} (só os tocados), pdf{nome,b64}|null }
+   * Devolve a mensagem do primeiro problema ou ''.
+   */
+  function erroLancamento(form, motivosPorEtapa, hoje, defsCampos) {
+    if (!form.vendedor) return 'Escolha em nome de qual vendedor a visita será lançada.';
+    if (!form.negocio) return 'Escolha o negócio ou "Novo negócio".';
+    if (!dataValida(form.data, hoje)) return 'Informe a data da visita (não pode ser futura).';
+    if (form.hora && !/^([01]\d|2[0-3]):[0-5]\d$/.test(form.hora)) return 'Hora inválida.';
+    if (form.negocio === 'NOVO' && !String((form.ident || {}).cliente || '').trim()) return 'Informe o nome do cliente.';
+    var c = form.campos || {};
+    if (!form.pdf && !String(c.assunto || '').trim()) return 'Escreva o que foi tratado na visita ou anexe o PDF do projeto.';
+    if (c.etapa === 'Perdidos' && !c.motivo) return 'Perdidos: escolha o motivo da perda.';
+    var ok = motivosDaEtapa(motivosPorEtapa, c.etapa);
+    if (ok && c.motivo && ok.indexOf(c.motivo) < 0) return 'O motivo escolhido não combina com a etapa.';
+    var ks = Object.keys(c);
+    for (var i = 0; i < ks.length; i++) {
+      var d = (defsCampos || []).filter(function (x) { return x.key === ks[i]; })[0];
+      if (d && (d.tipo === 'valor' || d.tipo === 'numero') && String(c[ks[i]] == null ? '' : c[ks[i]]).trim() !== '') {
+        var num = parseNumeroBR(c[ks[i]]);
+        if (num === null || num < 0) return d.rotulo + ': número inválido.';
+      }
+    }
+    return '';
+  }
+
+  /** Pedido para o servidor: só vai o que foi preenchido. */
+  function pedidoLancamento(form, registroId) {
+    var campos = {};
+    Object.keys(form.campos || {}).forEach(function (k) {
+      var v = form.campos[k];
+      if (Array.isArray(v) ? v.length : String(v == null ? '' : v).trim() !== '') campos[k] = v;
+    });
+    var ident = {};
+    Object.keys(form.ident || {}).forEach(function (k) { var v = String(form.ident[k] == null ? '' : form.ident[k]).trim(); if (v) ident[k] = v; });
+    var p = { vendedor: form.vendedor, negocio: form.negocio, data: form.data, ident: ident, campos: campos, registro_id: registroId };
+    if (form.hora) p.hora = form.hora;
+    if (form.pdf) p.pdf = { nome: form.pdf.nome, b64: form.pdf.b64 };
+    return p;
+  }
+
+  /** "alteração" que o app mostra na ficha (ação do registro). */
+  function rotuloAlteracao(a) {
+    return { 'editou visita': 'editou uma visita', 'lançou visita': 'lançou uma visita', 'anexou PDF': 'anexou o PDF do projeto', 'rejeitou visita': 'rejeitou uma visita', 'excluiu visita': 'excluiu uma visita', 'corrigiu identificação': 'corrigiu a identificação', 'editou o negócio': 'editou o negócio', 'trocou vendedor': 'passou o negócio para outro vendedor' }[a] || String(a || '');
+  }
+
+  /* ---------- links ---------- */
+
+  function linkSeguro(u) { return /^https:\/\/(drive|docs)\.google\.com\//.test(String(u || '')) ? String(u) : ''; }
+  function mapaUrl(gps) { return gps && ehNum(gps.lat) && ehNum(gps.lng) ? 'https://www.google.com/maps?q=' + gps.lat + ',' + gps.lng : ''; }
+  function telefoneLink(t) {
+    var d = String(t || '').replace(/\D/g, '');
+    return d.length >= 8 ? 'tel:' + (String(t).trim().charAt(0) === '+' ? '+' : '') + d : '';
+  }
+
+  /** Mensagem amigável para falhas de rede. */
+  function msgRede(e) {
+    if (e && e.name === 'AbortError') return 'O servidor demorou demais para responder. Tente de novo.';
+    return 'Sem conexão com o servidor. Confira a internet e o endereço configurado.';
+  }
+
+  function textoAplicado(status, n) {
+    var plural = n !== 1;
+    var parte = status === 'Liberada' ? 'liberada' : status === 'Rejeitada' ? 'rejeitada' : 'devolvida para pendente';
+    if (plural) parte = parte.replace('liberada', 'liberadas').replace('rejeitada', 'rejeitadas').replace('devolvida', 'devolvidas');
+    return (plural ? n + ' visitas ' : '1 visita ') + parte;
   }
 
   return {
-    APP_VERSAO, ETAPAS, ETAPA_NOMES, ETAPA_PROJETOS, SUB_AGUARDANDO, SUB_PRONTO, ORIGEM_PROJETOS, SAIDAS, ETAPAS_ABERTAS,
-    CAMPOS, FORMS, MOTIVOS_GANHO, MOTIVOS_PERDA, ORIGENS, CAPTACOES, SEGMENTOS, TIPOS_SISTEMA, SLOTS_ENTREGA, MUNICIPIOS,
-    FOTO_MAX_LADO, FOTO_QUALIDADE, MAX_KML_BYTES, MAX_PROPOSTA_BYTES, MAX_ARQUIVO_BYTES,
-    canonEtapa, campoPorChave, camposAudio, formDaEtapa, camposDoForm, motivosDaEtapa, opcoesDoCampo, campoVisivel,
-    aplicarCampos, etapaDe, substatusDe, itensEntrega, projetoPronto,
-    parseValor, parseCoord, coordNoBrasil, valorHa, areaDoNegocio, valorComHa,
-    ehVideo, tipoAnexo, erroAnexo, dimensoesFoto, nomeAnexoPacote,
-    sanitizeNome, fmtDataCurta, fmtHora, nomeRelatorio, gerarCodigoProvisorio, gerarId, extPorMime, limparTelefone, dataHoraVisita, quandoDoRegistro,
-    mesclarCampos, listaNegocios, rotuloNegocio, validarRegistro, fmtDur, fmtBytes,
-    semAcento, mesmoVendedor, hojeIso, acaoVencida, parseQuando, fmtDataBR, fmtQuando, fmtNum, fmtReais, valorPorHa, temValorProjeto, mapaLink, rotuloEtapa, rotuloSlot, textoCampo,
-    statusVisita, podeExcluirRegistro, podeLimparArquivos, unirNegocios, filtrarNegocios, municipiosDisponiveis, etapasDisponiveis, acoesVencidas,
-    contagemPorEtapa, negociosDaEtapa, negociosSemEtapa, subListasProjetos, origensDaEtapa, destinosDoNegocio, rotuloAcao,
-    entregaPendente, chaveEntrega, baixaAutomatica,
-    avisosPendentes, avisosDoNegocio, quandoAviso, textoAviso,
+    STATUS: STATUS, ROTULO_STATUS: ROTULO_STATUS, MESES: MESES,
+    ehNum: ehNum, fmtNum: fmtNum, fmtReais: fmtReais, rsPorHa: rsPorHa, textoValorProjeto: textoValorProjeto,
+    quandoCurto: quandoCurto, quandoLongo: quandoLongo, mesBR: mesBR, dataBR: dataBR, estrelas: estrelas,
+    rotuloOpcao: rotuloOpcao, textoCampo: textoCampo, semAcento: semAcento, filtrar: filtrar, contarStatus: contarStatus,
+    novasPendentes: novasPendentes, idsPendentes: idsPendentes, mesclar: mesclar, remover: remover, agruparPorStatus: agruparPorStatus, dividir: dividir,
+    valorInicial: valorInicial, igualValor: igualValor, igualPorTipo: igualPorTipo, alteracoes: alteracoes, alteracoesNegocio: alteracoesNegocio, erroEdicaoNegocio: erroEdicaoNegocio,
+    simNao: simNao, parseNumeroBR: parseNumeroBR, textoValorHa: textoValorHa, textoCampoHa: textoCampoHa, versaoMenor: versaoMenor, SERVIDOR_MINIMO: SERVIDOR_MINIMO,
+    ordenarEtapas: ordenarEtapas, destinosTroca: destinosTroca, somarTroca: somarTroca, resumoTroca: resumoTroca,
+    urlHttps: urlHttps, urlServidorValida: urlServidorValida, codigoNormal: codigoNormal, codificarCfg: codificarCfg, lerCfgDoHash: lerCfgDoHash,
+    linkSeguro: linkSeguro, mapaUrl: mapaUrl, telefoneLink: telefoneLink, msgRede: msgRede, textoAplicado: textoAplicado,
+    APP_SERVIDOR: APP_SERVIDOR, PERFIS: PERFIS, nomeOperador: nomeOperador, verificarServidor: verificarServidor, erroEnderecos: erroEnderecos,
+    filtrarNegocios: filtrarNegocios, rotuloEtapa: rotuloEtapa, motivosDaEtapa: motivosDaEtapa, camposVisiveis: camposVisiveis,
+    hojeISO: hojeISO, dataValida: dataValida, erroLancamento: erroLancamento, pedidoLancamento: pedidoLancamento, rotuloAlteracao: rotuloAlteracao,
   };
 });
