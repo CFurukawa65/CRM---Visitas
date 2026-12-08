@@ -42,7 +42,7 @@
     sync: { rodando: false, erro: '', aviso: '', ultimaTentativa: 0 },
     histAberto: '',
     gps: { status: 'idle', best: null, watchId: null, timer: null },
-    rec: null, enviando: false, instalar: null,
+    rec: null, enviando: false, instalar: null, aguardandoLink: false,
   };
   const novoDraft = () => ({
     negocioSel: '', destino: '', valores: {}, digitado: {}, texto: { cliente: '', fazenda: '', municipio: '', telefone: '' }, audios: {}, pdf: null, anexos: [],
@@ -63,19 +63,37 @@
   }
   const b64uEnc = (s) => btoa(unescape(encodeURIComponent(s))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const b64uDec = (s) => decodeURIComponent(escape(atob(s.replace(/-/g, '+').replace(/_/g, '/'))));
-  function aplicarLinkConfig() {
+  /** Lê o link "#cfg=" SEM aplicar nada e tira o código da barra de endereço. */
+  function lerLinkConfig() {
     const m = location.hash.match(/#cfg=([^&]+)/);
-    if (!m) return false;
-    try {
-      const o = JSON.parse(b64uDec(m[1]));
-      if (o.endpoint) S.endpoint = o.endpoint;
-      if (o.token) S.token = o.token;
-      if (o.vendedor) S.vendedor = o.vendedor;
-      if (Array.isArray(o.vendedores)) S.vendedores = o.vendedores;
-      gravarCfg();
-      history.replaceState(null, '', location.pathname + location.search);
-      return true;
-    } catch (e) { return false; }
+    if (!m) return null;
+    try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* sem histórico */ }
+    let o = null;
+    try { o = JSON.parse(b64uDec(m[1])); } catch (e) { o = null; }
+    return L.planoLinkCfg(o, S);
+  }
+  function aplicarPlanoLink(p) { Object.assign(S, p.novo); gravarCfg(); }
+  const qtdPendentes = () => S.registros.filter((r) => r.status !== 'enviado').length;
+  /** Pede o OK do vendedor antes de usar o link. Enquanto a pergunta está aberta, nada é enviado nem buscado. */
+  function confirmarLink(p) {
+    return new Promise((resolve) => {
+      const pend = qtdPendentes();
+      const fim = (ok) => { fecharModal(); if (ok) aplicarPlanoLink(p); S.aguardandoLink = false; resolve(ok); };
+      const endereco = !p.novo.endpoint ? 'não vem no link'
+        : L.enderecoCurto(p.novo.endpoint) + (!p.mudaEndereco ? ' (o mesmo de hoje)' : S.endpoint ? ' (MUDA; hoje: ' + L.enderecoCurto(S.endpoint) + ')' : '');
+      const codigo = p.apagaCodigo ? 'o atual será apagado; digite o novo em Config'
+        : !p.novo.token ? 'a digitar em Config' : p.novo.token === S.token ? 'o mesmo de hoje' : 'o que vem no link';
+      modal([
+        h('h3', null, 'Usar a configuração do link?'),
+        h('p', { class: 'ajuda' }, 'Só confirme se o link veio do escritório ou se foi você que gerou.'),
+        h('div', { class: 'ajuda', id: 'link-endereco' }, 'Endereço do recebedor: ' + endereco),
+        h('div', { class: 'ajuda', id: 'link-vendedor' }, 'Vendedor: ' + (p.novo.vendedor || 'a escolher')),
+        h('div', { class: 'ajuda', id: 'link-codigo' }, 'Código de acesso: ' + codigo),
+        pend && p.mudaEndereco ? h('div', { class: 'ajuda msg-erro', id: 'link-pendentes' }, 'Atenção: há ' + pend + ' registro(s) ainda não enviado(s). Se usar o link, eles irão para o novo endereço.') : null,
+        h('button', { class: 'btn primario', type: 'button', id: 'btn-link-cancelar', onclick: () => fim(false) }, 'Cancelar'),
+        h('button', { class: 'btn', type: 'button', id: 'btn-link-usar', onclick: () => fim(true) }, 'Usar o link'),
+      ]);
+    });
   }
 
   /* ---------- banco local (IndexedDB) ----------
@@ -697,9 +715,10 @@
   function abrirEntrega(chave) {
     const e = S.entregas[chave];
     if (!e) { toast('Arquivo ainda não está no aparelho.', 'erro'); return; }
-    const url = URL.createObjectURL(e.blob);
-    const visualizavel = /^(application\/pdf|image\/)/.test(e.mime || '');
-    if (visualizavel) window.open(url, '_blank');
+    // só PDF e fotos abrem na tela; o resto é apenas baixado (e o que o navegador executaria vai como arquivo comum)
+    const blob = L.executaNoNavegador(e.mime) ? new Blob([e.blob], { type: 'application/octet-stream' }) : e.blob;
+    const url = URL.createObjectURL(blob);
+    if (L.abreNoNavegador(e.mime)) window.open(url, '_blank');
     else { const a = h('a', { href: url, download: e.nome }); document.body.append(a); a.click(); a.remove(); }
     setTimeout(() => URL.revokeObjectURL(url), 120000);
   }
@@ -1187,6 +1206,7 @@
   }
   async function postar(obj) {
     if (!S.endpoint) throw new Error('Endereço do recebedor não configurado (aba Config).');
+    if (!S.token) throw new Error('Informe o código de acesso (aba Config).'); // sem código nada sai do aparelho
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), 90000);
     try {
@@ -1228,10 +1248,10 @@
   }
 
   async function enviarPendentes(manual) {
-    if (S.enviando) return;
+    if (S.enviando || S.aguardandoLink) return;
     const fila = S.registros.filter((r) => r.status !== 'enviado').sort((a, b) => Date.parse(a.criadoEm) - Date.parse(b.criadoEm));
     if (!fila.length) { if (manual) toast('Nada pendente.'); return; }
-    if (!S.endpoint) { if (manual) toast('Configure o endereço do recebedor na aba Config.', 'erro'); return; }
+    if (!S.endpoint || !S.token) { if (manual) toast('Configure o endereço do recebedor e o código de acesso na aba Config.', 'erro'); return; }
     S.enviando = true;
     let ok = 0, falhas = 0;
     for (const reg of fila) {
@@ -1267,7 +1287,7 @@
   }
 
   async function sincronizar(manual) {
-    if (S.sync.rodando) return;
+    if (S.sync.rodando || S.aguardandoLink) return;
     if (!S.endpoint || !S.token || !S.vendedor) { if (manual) toast('Informe o endereço, o seu nome e o código de acesso em Config.', 'erro'); return; }
     if (!navigator.onLine) { if (manual) toast('Sem sinal. Mostrando o que está salvo no aparelho.', 'erro'); return; }
     S.sync.rodando = true; S.sync.erro = ''; renderSyncInfo();
@@ -1413,8 +1433,24 @@
     const ep = h('input', { type: 'url', id: 'cfg-endpoint', value: S.endpoint, placeholder: 'https://script.google.com/macros/s/…/exec', autocomplete: 'off' });
     const tk = h('input', { type: 'password', id: 'cfg-token', value: S.token, placeholder: 'Código de acesso', autocomplete: 'off' });
     const infoArm = h('div', { class: 'ajuda', id: 'cfg-armazenamento' }, 'Calculando…');
+    /** Guarda endereço e código da tela: só aceita Apps Script, confirma a troca de endereço e não leva o código antigo junto. */
+    const guardarDaTela = () => {
+      const p = L.planoTelaCfg(ep.value, tk.value, S);
+      if (p.erro) { toast(p.erro, 'erro'); return null; }
+      if (p.mudaEndereco) {
+        const pend = qtdPendentes();
+        const aviso = 'O endereço do recebedor vai mudar.' + (p.apagaCodigo ? ' O código de acesso atual será apagado.' : '') +
+          (pend ? ' Há ' + pend + ' registro(s) não enviado(s), que passarão a ir para o novo endereço.' : '') + ' Continuar?';
+        if (!confirm(aviso)) { ep.value = S.endpoint; tk.value = S.token; return null; }
+      }
+      S.endpoint = p.endpoint; S.token = p.token; tk.value = p.token; gravarCfg();
+      return p;
+    };
     const salvarCfgBtn = h('button', { class: 'btn primario', type: 'button', id: 'cfg-salvar', onclick: () => {
-      S.endpoint = ep.value.trim(); S.token = tk.value.trim(); gravarCfg(); toast('Configuração salva ✓'); enviarPendentes(); S.sync.ultimaTentativa = 0; sincronizar(true);
+      const p = guardarDaTela();
+      if (!p) return;
+      if (p.apagaCodigo) { toast('Endereço trocado. Agora digite o código de acesso e salve.', 'erro'); return; }
+      toast('Configuração salva ✓'); enviarPendentes(); S.sync.ultimaTentativa = 0; sincronizar(true);
     } }, 'Salvar configuração');
     const teste = h('div', { class: 'ajuda', id: 'cfg-teste' });
     const ents = Object.keys(S.entregas).map((k) => S.entregas[k]);
@@ -1433,8 +1469,8 @@
         h('div', { class: 'campo' }, h('div', { class: 'rotulo' }, 'Endereço do recebedor'), ep),
         h('div', { class: 'campo' }, h('div', { class: 'rotulo' }, 'Código de acesso'), tk, h('div', { class: 'ajuda' }, 'Pessoal: é o código que o escritório entregou para o seu nome.')),
         h('div', { class: 'reg-acoes' }, salvarCfgBtn,
-          h('button', { class: 'btn', type: 'button', onclick: async () => {
-            S.endpoint = ep.value.trim(); S.token = tk.value.trim(); gravarCfg();
+          h('button', { class: 'btn', type: 'button', id: 'cfg-testar', onclick: async () => {
+            if (!guardarDaTela()) return;
             teste.textContent = 'Testando…';
             try {
               const r = await fetch(S.endpoint + (S.endpoint.indexOf('?') >= 0 ? '&' : '?') + 'acao=ping', { redirect: 'follow' });
@@ -1524,7 +1560,8 @@
   async function iniciar() {
     const c = lerCfg();
     S.vendedor = c.vendedor || ''; S.endpoint = c.endpoint || ''; S.token = c.token || ''; S.vendedores = c.vendedores || [];
-    const veioLink = aplicarLinkConfig();
+    const link = lerLinkConfig();
+    S.aguardandoLink = !!(link && !link.erro && link.muda); // nada sai nem entra até o vendedor responder
     document.body.append(h('datalist', { id: 'dl-municipios' }, L.MUNICIPIOS.map((m) => h('option', { value: m }))));
     try { S.registros = await DB.todosRegistros(); } catch (e) { S.registros = []; toast('Armazenamento local indisponível neste navegador.', 'erro'); }
     try {
@@ -1564,8 +1601,12 @@
 
     await limparArquivosLiberados();
     mostrarTela('funil');
+    if (link) {
+      if (link.erro) toast(link.erro, 'erro');
+      else if (!link.muda) aplicarPlanoLink(link);
+      else if (await confirmarLink(link)) { toast('Configuração recebida ✓'); renderTudo(); }
+    }
     if (!S.vendedor) pedirVendedor();
-    if (veioLink) toast('Configuração recebida ✓');
     enviarPendentes();
     sincronizar();
   }
