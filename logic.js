@@ -7,7 +7,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  const APP_VERSAO = '2.0.0';
+  const APP_VERSAO = '2.0.1';
   const MESES = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
 
   /* ---------- funil: as 8 etapas (nomes oficiais, iguais aos do Processador) ---------- */
@@ -676,7 +676,62 @@
     return { titulo: quem + ' ' + acao, quando: quandoAviso(a && a.quando), detalhe: String((a && a.resumo) || '') };
   }
 
+  /* ---------- segurança (2.0.1): endereço do recebedor, link de configuração e arquivos recebidos ---------- */
+  const RE_RECEBEDOR = /^https:\/\/script\.google\.com\/(?:macros|a\/macros\/[\w.-]+|a\/[\w.-]+\/macros)\/s\/([\w-]+)\/exec$/;
+  const urlRecebedorValida = (u) => typeof u === 'string' && RE_RECEBEDOR.test(u);
+
+  /** Versão curta do endereço, para o vendedor comparar: começo e fim da identificação. */
+  function enderecoCurto(u) {
+    const m = RE_RECEBEDOR.exec(String(u || ''));
+    if (!m) return String(u || '').slice(0, 80);
+    const id = m[1];
+    return '…/s/' + (id.length > 16 ? id.slice(0, 8) + '…' + id.slice(-6) : id) + '/exec';
+  }
+
+  /**
+   * O que um link "#cfg=" mudaria. Não altera nada.
+   * Devolve { erro } ou { novo:{endpoint,token,vendedor,vendedores}, muda, mudaEndereco, apagaCodigo }.
+   */
+  function planoLinkCfg(o, atual) {
+    if (!o || typeof o !== 'object' || Array.isArray(o)) return { erro: 'Link de configuração ilegível. Nada foi alterado.' };
+    const texto = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+    const ep = texto(o.endpoint, 400);
+    if (o.endpoint && !urlRecebedorValida(ep)) return { erro: 'O link aponta para um endereço que não é do Google Apps Script. Nada foi alterado.' };
+    const antes = { endpoint: atual.endpoint || '', token: atual.token || '', vendedor: atual.vendedor || '' };
+    const novo = {
+      endpoint: ep || antes.endpoint,
+      token: '',
+      vendedor: texto(o.vendedor, 80) || antes.vendedor,
+      vendedores: Array.isArray(o.vendedores) ? o.vendedores.filter((v) => typeof v === 'string' && v.trim()).slice(0, 100) : (atual.vendedores || []),
+    };
+    const mudaEndereco = novo.endpoint !== antes.endpoint;
+    const doLink = texto(o.token, 200);
+    novo.token = doLink || (mudaEndereco ? '' : antes.token); // o código antigo nunca segue para um endereço novo
+    return {
+      novo, mudaEndereco,
+      apagaCodigo: mudaEndereco && !!antes.token && !doLink,
+      muda: mudaEndereco || novo.token !== antes.token || novo.vendedor !== antes.vendedor,
+    };
+  }
+
+  /** Endereço e código digitados em Config → { erro } ou { endpoint, token, mudaEndereco, apagaCodigo }. */
+  function planoTelaCfg(endpoint, token, atual) {
+    const ep = String(endpoint || '').trim(), tk = String(token || '').trim();
+    const antes = atual.endpoint || '';
+    if (ep === antes) return { endpoint: ep, token: tk, mudaEndereco: false, apagaCodigo: false };
+    if (ep && !urlRecebedorValida(ep)) return { erro: 'Endereço não aceito: use o do Google Apps Script, começando com https://script.google.com/ e terminando em /exec.' };
+    const apaga = !!antes && !!atual.token && tk === atual.token; // é o código antigo que ficou no campo
+    return { endpoint: ep, token: apaga ? '' : tk, mudaEndereco: !!antes, apagaCodigo: apaga };
+  }
+
+  const mimeBase = (mime) => String(mime || '').split(';')[0].trim().toLowerCase();
+  /** Só PDF e fotos abrem na tela; o resto é apenas baixado. */
+  const abreNoNavegador = (mime) => /^(application\/pdf|image\/(jpeg|jpg|png|webp))$/.test(mimeBase(mime));
+  /** Tipos que o navegador pode executar como página: são baixados como arquivo comum. */
+  const executaNoNavegador = (mime) => /^(text\/html|text\/xml|application\/xml|application\/xhtml\+xml|image\/svg\+xml)$/.test(mimeBase(mime));
+
   return {
+    urlRecebedorValida, enderecoCurto, planoLinkCfg, planoTelaCfg, abreNoNavegador, executaNoNavegador,
     APP_VERSAO, ETAPAS, ETAPA_NOMES, ETAPA_PROJETOS, SUB_AGUARDANDO, SUB_PRONTO, ORIGEM_PROJETOS, SAIDAS, ETAPAS_ABERTAS,
     CAMPOS, FORMS, MOTIVOS_GANHO, MOTIVOS_PERDA, ORIGENS, CAPTACOES, SEGMENTOS, TIPOS_SISTEMA, SLOTS_ENTREGA, MUNICIPIOS,
     FOTO_MAX_LADO, FOTO_QUALIDADE, MAX_KML_BYTES, MAX_PROPOSTA_BYTES, MAX_ARQUIVO_BYTES,
