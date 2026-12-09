@@ -7,7 +7,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  const APP_VERSAO = '2.0.1';
+  const APP_VERSAO = '2.0.2';
   const MESES = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
 
   /* ---------- funil: as 8 etapas (nomes oficiais, iguais aos do Processador) ---------- */
@@ -103,15 +103,15 @@
     { key: 'municipio', grupo: 'ident', tipo: 'texto_voz', rotulo: 'Município', exemplo: 'Ex.: Batayporã', max: 30 },
     { key: 'telefone', grupo: 'ident', tipo: 'telefone', rotulo: 'Telefone', exemplo: 'Ex.: (67) 99999-0000' },
     // narrativos (voz ou digitação)
-    { key: 'assunto', grupo: 'campo', tipo: 'voz', rotulo: 'O que foi tratado na visita', exemplo: 'Ex.: Apresentei o projeto de 6 pivôs; o cliente quer ajustar o valor', max: 180 },
-    { key: 'observacoes', grupo: 'campo', tipo: 'voz', rotulo: 'Observações gerais (fale à vontade)', exemplo: 'Ex.: Cliente comparando com outra marca; decide depois da colheita', max: 300 },
-    { key: 'proxima_acao', grupo: 'campo', tipo: 'voz', rotulo: 'Próxima ação', exemplo: 'Ex.: Voltar na sexta com o valor ajustado', max: 90 },
-    { key: 'requisitos', grupo: 'campo', tipo: 'voz', rotulo: 'Requisitos do projeto', exemplo: 'Ex.: 2 pivôs de 80 ha, captação no córrego a 1,2 km, energia trifásica no local', max: 240 },
-    { key: 'energia_eletrica', grupo: 'campo', tipo: 'voz', rotulo: 'Energia elétrica', exemplo: 'Ex.: Rede trifásica a 800 m; cliente pediu a ligação à concessionária', max: 90 },
-    { key: 'implantacao', grupo: 'campo', tipo: 'voz', rotulo: 'Implantação do projeto', exemplo: 'Ex.: Obra civil por conta do cliente; montagem em março', max: 120 },
-    { key: 'participantes', grupo: 'campo', tipo: 'voz', rotulo: 'Participantes da reunião', exemplo: 'Ex.: Valdemir, o filho Marcos e o gerente da fazenda', max: 60 },
+    { key: 'assunto', grupo: 'campo', tipo: 'voz', rotulo: 'O que foi tratado na visita', exemplo: 'Ex.: Apresentei o projeto de 6 pivôs; o cliente quer ajustar o valor', max: 360 },
+    { key: 'observacoes', grupo: 'campo', tipo: 'voz', rotulo: 'Observações gerais (fale à vontade)', exemplo: 'Ex.: Cliente comparando com outra marca; decide depois da colheita', max: 360 },
+    { key: 'proxima_acao', grupo: 'campo', tipo: 'voz', rotulo: 'Próxima ação', exemplo: 'Ex.: Voltar na sexta com o valor ajustado', max: 360 },
+    { key: 'requisitos', grupo: 'campo', tipo: 'voz', rotulo: 'Requisitos do projeto', exemplo: 'Ex.: 2 pivôs de 80 ha, captação no córrego a 1,2 km, energia trifásica no local', max: 360 },
+    { key: 'energia_eletrica', grupo: 'campo', tipo: 'voz', rotulo: 'Energia elétrica', exemplo: 'Ex.: Rede trifásica a 800 m; cliente pediu a ligação à concessionária', max: 360 },
+    { key: 'implantacao', grupo: 'campo', tipo: 'voz', rotulo: 'Implantação do projeto', exemplo: 'Ex.: Obra civil por conta do cliente; montagem em março', max: 360 },
+    { key: 'participantes', grupo: 'campo', tipo: 'voz', rotulo: 'Participantes da reunião', exemplo: 'Ex.: Valdemir, o filho Marcos e o gerente da fazenda', max: 360 },
     { key: 'concorrente_nome', grupo: 'campo', tipo: 'voz', rotulo: 'Qual concorrente?', exemplo: 'Ex.: Bauer', max: 60, mostrarSe: { key: 'concorrente', igual: 'sim' } },
-    { key: 'pagamento_detalhe', grupo: 'campo', tipo: 'voz', rotulo: 'Detalhe do pagamento', exemplo: 'Ex.: Financiamento BB, entrada de 20%', max: 90 },
+    { key: 'pagamento_detalhe', grupo: 'campo', tipo: 'voz', rotulo: 'Detalhe do pagamento', exemplo: 'Ex.: Financiamento BB, entrada de 20%', max: 360 },
     // seleções, datas, valores
     { key: 'captacao', grupo: 'campo', tipo: 'opcoes', rotulo: 'Captação', opcoes: asOpcoes(CAPTACOES) },
     { key: 'previsao_contato', grupo: 'campo', tipo: 'data', rotulo: 'Previsão de contato' },
