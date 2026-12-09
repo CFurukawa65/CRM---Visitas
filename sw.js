@@ -1,5 +1,5 @@
 /* sw.js — guarda os arquivos do app no aparelho para abrir sem sinal. Troque a VERSAO a cada nova versão do app. */
-const VERSAO = 'crm-copasul-2.0.2';
+const VERSAO = 'crm-copasul-2.1.0';
 const ARQUIVOS = ['./', './index.html', './style.css', './funil.css', './logic.js', './app.js', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {
