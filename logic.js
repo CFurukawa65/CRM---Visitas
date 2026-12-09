@@ -7,7 +7,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  const APP_VERSAO = '2.0.2';
+  const APP_VERSAO = '2.1.0';
   const MESES = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
 
   /* ---------- funil: as 8 etapas (nomes oficiais, iguais aos do Processador) ---------- */
@@ -730,7 +730,97 @@
   /** Tipos que o navegador pode executar como página: são baixados como arquivo comum. */
   const executaNoNavegador = (mime) => /^(text\/html|text\/xml|application\/xml|application\/xhtml\+xml|image\/svg\+xml)$/.test(mimeBase(mime));
 
+  /* ---------- carteira permanente (2.1.0): o aparelho guarda todos os negócios do vendedor e só baixa o que mudou ---------- */
+  const SYNC_FAIXAS_POR_PEDIDO = 6;       // faixas de negócios que vêm em cada pedido ao recebedor
+  const SYNC_RETIRADA_MIN = 5;            // a partir de tantas retiradas de uma vez...
+  const SYNC_RETIRADA_FRACAO = 0.5;       // ...e mais da metade do que há no aparelho, a retirada fica suspensa (parece erro, não decisão)
+  const LISTA_PAGINA = 60;                // negócios mostrados por vez nas listas longas
+
+  const ehTextoId = (x) => typeof x === 'string' && x !== '' && x.length <= 120;
+
+  /** Negócio como veio do escritório, com o mínimo que o app exige para não quebrar a tela. Sem id válido = descartado (null). */
+  function negocioDoServidor(n) {
+    if (!n || typeof n !== 'object' || Array.isArray(n) || !ehTextoId(n.id)) return null;
+    const o = Object.assign({}, n);
+    if (!o.campos || typeof o.campos !== 'object' || Array.isArray(o.campos)) o.campos = {};
+    if (!Array.isArray(o.historico)) o.historico = [];
+    ['cliente', 'fazenda', 'municipio', 'telefone'].forEach((k) => { if (typeof o[k] !== 'string') o[k] = o[k] == null ? '' : String(o[k]); });
+    if (typeof o._v !== 'string') o._v = '';
+    return o;
+  }
+
+  /**
+   * O que fazer com o índice que o escritório publicou.
+   *  locais: negócios guardados no aparelho ({ id, _v }).   indice: { itens: [{ id, v, b }], retirados: [{ id }], visitas: { v } }.   meta: o último registro de sincronização.
+   * Devolve: faixas a baixar, ids novos ou mudados, ids a retirar, se a retirada foi suspensa, os ids que ficam no aparelho mas não estão mais na lista do escritório
+   * (orfaos: retirada suspensa, ou retirados há mais tempo do que o escritório guarda a lista) e se as visitas mudaram.
+   * Nada sai do aparelho se não estiver na lista de retirados.
+   */
+  function planoSincronizacao(locais, indice, meta) {
+    const itens = Array.isArray(indice && indice.itens) ? indice.itens.filter((x) => x && ehTextoId(x.id)) : [];
+    const noIndice = {};
+    itens.forEach((x) => { noIndice[x.id] = x; });
+    const localPorId = {};
+    (locais || []).forEach((n) => { if (n && n.id) localPorId[n.id] = n; });
+    const mudados = itens.filter((x) => !localPorId[x.id] || (localPorId[x.id]._v || '') !== String(x.v || '')).map((x) => x.id);
+    const faixas = [];
+    itens.forEach((x) => { if (mudados.indexOf(x.id) >= 0 && typeof x.b === 'number' && faixas.indexOf(x.b) < 0) faixas.push(x.b); });
+    faixas.sort((a, b) => a - b);
+    const retirados = {};
+    (Array.isArray(indice && indice.retirados) ? indice.retirados : []).forEach((x) => { if (x && ehTextoId(x.id)) retirados[x.id] = true; });
+    let retirar = Object.keys(localPorId).filter((id) => retirados[id] && !noIndice[id]);
+    const total = Object.keys(localPorId).length;
+    const suspensa = retirar.length >= SYNC_RETIRADA_MIN && retirar.length > total * SYNC_RETIRADA_FRACAO;
+    const nSuspensos = suspensa ? retirar.length : 0;
+    if (suspensa) retirar = [];
+    const orfaos = Object.keys(localPorId).filter((id) => !noIndice[id] && retirar.indexOf(id) < 0);
+    const visV = indice && indice.visitas && indice.visitas.v ? String(indice.visitas.v) : '';
+    return { faixas, mudados, retirar, suspensa, nSuspensos, orfaos, visitasMudaram: !!visV && (!meta || meta.visV !== visV) };
+  }
+
+  /** Divide as faixas em pedidos de no máximo "tam". */
+  function lotesDeFaixas(faixas, tam) {
+    const t = tam > 0 ? tam : SYNC_FAIXAS_POR_PEDIDO, out = [];
+    for (let i = 0; i < faixas.length; i += t) out.push(faixas.slice(i, i + t));
+    return out;
+  }
+
+  /** Negócios que vieram nas faixas: só os que o índice lista (e só os que pedimos), já conferidos. */
+  function negociosDasFaixas(resposta, indice, aceitar) {
+    const noIndice = {};
+    ((indice && indice.itens) || []).forEach((x) => { if (x && x.id) noIndice[x.id] = true; });
+    const quero = aceitar ? {} : null;
+    if (quero) aceitar.forEach((id) => { quero[id] = true; });
+    const out = [];
+    Object.keys(resposta || {}).forEach((k) => {
+      const f = resposta[k];
+      if (!f || !Array.isArray(f.negocios)) return;
+      f.negocios.forEach((n) => { const ok = negocioDoServidor(n); if (ok && noIndice[ok.id] && (!quero || quero[ok.id])) out.push(ok); });
+    });
+    return out;
+  }
+
+  /** Lista de negócios do aparelho depois de aplicar o que veio (novos/mudados entram no lugar, retirados saem). */
+  function mesclarNegocios(atual, novos, retirarIds) {
+    const por = {};
+    (atual || []).forEach((n) => { por[n.id] = n; });
+    (novos || []).forEach((n) => { por[n.id] = n; });
+    (retirarIds || []).forEach((id) => { delete por[id]; });
+    return Object.keys(por).map((k) => por[k]);
+  }
+
+  /** Quantos negócios o aparelho guarda, quantos em andamento e quantos "fora da carteira". */
+  function resumoArquivo(negocios, orfaos) {
+    const lista = negocios || [];
+    const abertos = lista.filter((n) => ETAPAS_ABERTAS.indexOf(etapaDe(n)) >= 0).length;
+    return { total: lista.length, abertos, orfaos: (orfaos || []).length };
+  }
+
+  /** Mais itens para uma lista longa: limite atual + uma página. */
+  const proximoLimite = (limite, total) => Math.min(total, (limite > 0 ? limite : LISTA_PAGINA) + LISTA_PAGINA);
+
   return {
+    negocioDoServidor, planoSincronizacao, lotesDeFaixas, negociosDasFaixas, mesclarNegocios, resumoArquivo, proximoLimite, SYNC_FAIXAS_POR_PEDIDO, LISTA_PAGINA,
     urlRecebedorValida, enderecoCurto, planoLinkCfg, planoTelaCfg, abreNoNavegador, executaNoNavegador,
     APP_VERSAO, ETAPAS, ETAPA_NOMES, ETAPA_PROJETOS, SUB_AGUARDANDO, SUB_PRONTO, ORIGEM_PROJETOS, SAIDAS, ETAPAS_ABERTAS,
     CAMPOS, FORMS, MOTIVOS_GANHO, MOTIVOS_PERDA, ORIGENS, CAPTACOES, SEGMENTOS, TIPOS_SISTEMA, SLOTS_ENTREGA, MUNICIPIOS,

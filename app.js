@@ -98,7 +98,8 @@
 
   /* ---------- banco local (IndexedDB) ----------
    * v1: registros (visitas feitas aqui), arquivos (áudios/PDF/anexos), rascunho.
-   * v2: negocios + visitas_srv + meta = a carteira que veio do escritório (substituída inteira a cada atualização);
+   * v2: negocios + visitas_srv + meta = a carteira que veio do escritório. Desde a 2.1.0 é um arquivo permanente: só muda o que o escritório mudou
+   *     (cada negócio guarda "_v", a versão que veio de lá) e só sai o que o escritório retirou;
    *     meta também guarda 'avisos' e 'avisos_vistos'.
    * v3: entregaveis = arquivos que a engenharia entregou (chave "negocio/slot"), guardados para abrir sem sinal. */
   const DB = {
@@ -167,6 +168,16 @@
         negocios.forEach((x) => n.put(x));
         visitas.forEach((x) => v.put(x));
         t.objectStore('meta').put(meta, 'sync');
+      });
+    },
+    /** 2.1.0: aplica o que mudou na carteira, tudo ou nada. Os negócios que não estão aqui continuam como estão; só sai o que está em "retirarIds". */
+    aplicarCarteira(novos, retirarIds, visitas, meta) {
+      return this._tx(['negocios', 'visitas_srv', 'meta'], 'readwrite', (t) => {
+        const n = t.objectStore('negocios');
+        (novos || []).forEach((x) => n.put(x));
+        (retirarIds || []).forEach((id) => n.delete(id));
+        if (visitas) { const v = t.objectStore('visitas_srv'); v.clear(); visitas.forEach((x) => v.put(x)); }
+        if (meta) t.objectStore('meta').put(meta, 'sync');
       });
     },
     limparCarteira() {
@@ -803,6 +814,21 @@
     if (typeof c.valor_fechado === 'number' && c.valor_fechado > 0) out.push('Fechado: ' + L.valorComHa(c.valor_fechado, area));
     return out;
   }
+  /** Lista longa em partes: as primeiras e um botão "Mostrar mais". Preenche um contêiner que já existe. */
+  function pintarPaginado(caixa, itens, fazer) {
+    let lim = L.LISTA_PAGINA;
+    const pintar = () => {
+      const filhos = itens.slice(0, lim).map((x) => fazer(x));
+      if (itens.length > lim) filhos.push(h('button', { class: 'btn', type: 'button', 'data-mais': '1', onclick: () => { lim = L.proximoLimite(lim, itens.length); pintar(); } }, 'Mostrar mais (' + (itens.length - lim) + ' restantes)'));
+      caixa.replaceChildren(...filhos);
+    };
+    pintar();
+  }
+  function listaPaginada(itens, chave, fazer) {
+    const caixa = h('div', { class: 'lista-itens', 'data-pag': chave });
+    pintarPaginado(caixa, itens, fazer);
+    return caixa;
+  }
   function itemLista(n, o) {
     o = o || {};
     const c = n.campos || {};
@@ -816,6 +842,7 @@
         sub ? h('span', { class: 'estado ' + (sub === L.SUB_PRONTO ? 'ok' : 'atencao'), 'data-selo': 'situacao' }, sub) : null,
         nAvisos ? h('span', { class: 'estado atencao', 'data-selo': 'alterado' }, 'alterado pelo escritório') : null,
         !n.srv ? h('span', { class: 'estado atencao' }, 'aguardando liberação') : null,
+        foraDaCarteira(n.id) ? h('span', { class: 'estado atencao', 'data-selo': 'fora' }, 'fora da carteira do escritório') : null,
         n.srv && n.naoLiberadas.length ? h('span', { class: 'estado atencao' }, n.naoLiberadas.length + ' visita' + (n.naoLiberadas.length > 1 ? 's' : '') + ' não liberada' + (n.naoLiberadas.length > 1 ? 's' : '')) : null,
         L.itensEntrega(n).length && L.projetoPronto(n) ? h('span', { class: 'estado ok' }, L.itensEntrega(n).length + ' arquivo' + (L.itensEntrega(n).length > 1 ? 's' : '') + ' de Projetos') : null),
       linhasValores(n).map((t) => h('div', { class: 'neg-proj' }, t)),
@@ -847,7 +874,9 @@
       h('div', { class: 'card' },
         h('div', { class: 'reg-acoes' },
           h('button', { class: 'btn', id: 'btn-sync', type: 'button', onclick: () => { sincronizar(true); enviarPendentes(); } }, '↻ Atualizar')),
-        h('div', { class: 'ajuda', id: 'sync-info' }, textoSync())),
+        h('div', { class: 'ajuda', id: 'sync-info' }, textoSync()),
+        S.lista.length ? h('button', { class: 'link', type: 'button', id: 'btn-ver-tudo', onclick: () => { S.filtro = { busca: '', municipio: '', etapa: '', vencidas: false }; mostrarTela('lista'); } },
+          'Ver tudo: ' + S.lista.length + ' negócio' + (S.lista.length === 1 ? '' : 's') + ' no aparelho, com o histórico') : null),
       cardAvisos(avisosPend(), { id: 'card-avisos', titulo: 'Avisos do escritório', comNegocio: true, limite: 5 }),
       emAndamento ? h('div', { class: 'card em-andamento', id: 'card-andamento' }, h('h2', null, 'Visita em andamento'), h('div', null, nomeAndamento),
         h('div', { class: 'reg-acoes' }, h('button', { class: 'btn primario pequeno', type: 'button', id: 'btn-continuar', onclick: () => iniciarVisita(S.draft.negocioSel, S.draft.destino) }, 'Continuar'),
@@ -884,7 +913,7 @@
     grupos.forEach((g, i) => {
       blocos.push(h('div', { class: 'card grupo', 'data-grupo': g.titulo },
         h('h2', null, g.titulo + ' (' + g.itens.length + ')'),
-        g.itens.length ? h('div', { class: 'lista-itens' }, g.itens.map((n) => itemLista(n, { destino: e, semEtapa: g.de !== 'várias' && g.de !== 'Arquivado' ? true : false }))) : listaVazia('Nenhum negócio aqui.'),
+        g.itens.length ? listaPaginada(g.itens, 'grupo-' + i, (n) => itemLista(n, { destino: e, semEtapa: g.de !== 'várias' && g.de !== 'Arquivado' ? true : false })) : listaVazia('Nenhum negócio aqui.'),
         g.ocultos ? h('p', { class: 'ajuda' }, g.ocultos + ' em Projetos ainda aguardando o projeto da engenharia (aparecem aqui quando o projeto ficar pronto).') : null));
     });
     if (e === 'Projetos') {
@@ -895,7 +924,7 @@
         s.pronto.length ? h('div', { class: 'lista-itens' }, s.pronto.map((n) => itemLista(n, { semEtapa: true }))) : listaVazia('Nenhum projeto pronto ainda.')));
     } else {
       blocos.push(h('div', { class: 'card grupo', 'data-grupo': TITULO_LISTA[e] }, h('h2', null, TITULO_LISTA[e] + ' (' + emEtapa.length + ')'),
-        emEtapa.length ? h('div', { class: 'lista-itens' }, emEtapa.map((n) => itemLista(n, { semEtapa: true }))) : listaVazia('Nenhum negócio nesta etapa.')));
+        emEtapa.length ? listaPaginada(emEtapa, 'etapa', (n) => itemLista(n, { semEtapa: true })) : listaVazia('Nenhum negócio nesta etapa.')));
     }
     montar(raiz, voltar, h('div', { class: 'etapa-cabecalho' }, h('span', { class: 'etapa-num' }, ICONE_ETAPA[e] + ' ' + def.n), h('strong', null, def.t)), ...blocos);
   }
@@ -912,7 +941,7 @@
     if (cont) cont.textContent = filtroAtivo() ? vistos.length + ' de ' + S.lista.length + ' negócios' : S.lista.length + ' negócio' + (S.lista.length === 1 ? '' : 's');
     if (!S.lista.length) caixa.replaceChildren(h('div', { class: 'vazio' }, 'Nenhum negócio ainda. O escritório envia os negócios da sua carteira; ou crie um em Funil → Prospecção.'));
     else if (!vistos.length) caixa.replaceChildren(h('div', { class: 'vazio' }, 'Nenhum negócio com esses filtros.'));
-    else caixa.replaceChildren(...vistos.map((n) => itemLista(n)));
+    else pintarPaginado(caixa, vistos, (n) => itemLista(n));
   }
   function renderLista() {
     const raiz = $('#view-lista');
@@ -994,6 +1023,7 @@
         h('div', { class: 'ajuda' }, nVis + ' visita' + (nVis === 1 ? '' : 's') + (datas[0] ? ' · primeira ' + L.fmtDataBR(datas[0]) : '') + (datas[1] ? ' · última ' + L.fmtDataBR(datas[1]) : '')),
         !n.srv ? h('div', { class: 'ajuda' }, 'Criado neste aparelho — aguardando o escritório liberar.') : null,
         aviso ? h('div', { class: 'ajuda' }, aviso) : null,
+        foraDaCarteira(n.id) ? h('div', { class: 'ajuda', id: 'ficha-fora' }, 'Este negócio não está mais na sua carteira no escritório (passou para outro vendedor ou foi excluído). Fica aqui só para consulta.') : null,
         h('div', { class: 'ficha-acoes', id: 'ficha-acoes' },
           acoes.map((a) => h('button', { class: 'btn' + (a.atualizar ? ' primario' : ''), type: 'button', 'data-destino': a.destino, id: a.atualizar ? 'btn-atualizar-negocio' : null, onclick: () => iniciarVisita(n.id, a.destino) }, a.texto)),
           mapa ? h('a', { class: 'btn', id: 'btn-mapa', href: mapa, target: '_blank', rel: 'noopener' }, '📍 Abrir no mapa') : null)),
@@ -1277,46 +1307,148 @@
   /* ---------- carteira: o aparelho sempre se atualiza com o escritório ---------- */
   const SYNC_INTERVALO_MS = 5 * 60000;
   function textoSync() {
-    if (S.sync.rodando) return 'Atualizando com o escritório…';
+    if (S.sync.rodando) return 'Atualizando com o escritório…' + (S.sync.progresso ? ' ' + S.sync.progresso : '');
     const m = S.srv.meta;
     const q = m && m.quando ? 'Atualizado em ' + new Date(m.quando).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }) : 'Ainda não atualizado com o escritório';
-    return q + (S.sync.erro ? ' · sem conexão com o escritório: ' + S.sync.erro : S.sync.aviso ? ' · ' + S.sync.aviso : '');
+    const nArq = S.srv.negocios.length;
+    return q + (nArq ? ' · ' + nArq + ' negócio' + (nArq === 1 ? '' : 's') + ' guardado' + (nArq === 1 ? '' : 's') + ' no aparelho' : '') +
+      (S.sync.erro ? ' · sem conexão com o escritório: ' + S.sync.erro : S.sync.aviso ? ' · ' + S.sync.aviso : '');
   }
   function renderSyncInfo() {
     ['sync-info', 'cfg-sync-info'].forEach((id) => { const el = document.getElementById(id); if (el) el.textContent = textoSync(); });
+  }
+
+  /* negócios que o escritório retirou (ou que o aparelho ainda guarda depois de uma retirada suspensa): ficam só para consulta até o vendedor retirar */
+  let orfaosMapa = {};
+  const definirOrfaos = (meta) => { orfaosMapa = {}; ((meta && meta.orfaos) || []).forEach((id) => { orfaosMapa[id] = true; }); };
+  const foraDaCarteira = (id) => !!orfaosMapa[id];
+  const orfaosNoAparelho = () => { const tem = {}; S.srv.negocios.forEach((n) => { tem[n.id] = true; }); return Object.keys(orfaosMapa).filter((id) => tem[id]); };
+  const avisoDeRetirada = (meta) => (meta && meta.suspensos ? 'O escritório retirou ' + meta.suspensos + ' negócios de uma vez; mantive todos no aparelho (veja em Config).' : '');
+  function textoArquivo() {
+    const r = L.resumoArquivo(S.srv.negocios, orfaosNoAparelho());
+    if (!r.total) return 'Nenhum negócio guardado no aparelho ainda.';
+    return 'Guardado no aparelho: ' + r.total + ' negócio' + (r.total === 1 ? '' : 's') + ' (' + r.abertos + ' em andamento), com o histórico completo.' +
+      (r.orfaos ? ' ' + r.orfaos + ' não está' + (r.orfaos === 1 ? '' : 'ão') + ' mais na carteira do escritório.' : '');
   }
 
   async function sincronizar(manual) {
     if (S.sync.rodando || S.aguardandoLink) return;
     if (!S.endpoint || !S.token || !S.vendedor) { if (manual) toast('Informe o endereço, o seu nome e o código de acesso em Config.', 'erro'); return; }
     if (!navigator.onLine) { if (manual) toast('Sem sinal. Mostrando o que está salvo no aparelho.', 'erro'); return; }
-    S.sync.rodando = true; S.sync.erro = ''; renderSyncInfo();
+    S.sync.rodando = true; S.sync.erro = ''; S.sync.progresso = ''; renderSyncInfo();
     let atualizou = false;
     try {
-      const j = await postar({ acao: 'carteira' });
-      if (Array.isArray(j.avisos)) { S.avisos = j.avisos; DB.put('meta', j.avisos, 'avisos').catch(() => {}); }
-      if (j.carteira && L.mesmoVendedor(j.carteira.vendedor, S.vendedor)) {
-        const negocios = j.carteira.negocios || [], visitas = j.carteira.visitas || [];
-        const meta = { quando: new Date().toISOString(), geradoEm: j.carteira.gerado_em || '', versaoProc: j.carteira.versao_proc || '', vendedor: S.vendedor };
-        await DB.salvarCarteira(negocios, visitas, meta);
-        S.srv = { negocios, visitas, meta };
-        S.sync.aviso = '';
-        atualizou = true;
-        await limparArquivosLiberados();
-        await limparEntregasObsoletas();
-        if (manual) toast('Carteira atualizada ✓ (' + negocios.length + ' negócio' + (negocios.length === 1 ? '' : 's') + ')');
-      } else {
-        S.sync.aviso = j.aviso || 'Nada novo do escritório.';
-        if (manual) toast(S.sync.aviso);
-      }
+      const m = S.srv.meta;
+      const sig = m && m.modo === 'permanente' && m.sigIndice && L.mesmoVendedor(m.vendedor, S.vendedor) ? m.sigIndice : '';
+      let j = null;
+      try { j = await postar({ acao: 'indice', sig }); }
+      catch (e) { if (e && e.servidor && /a[cç][aã]o desconhecida/i.test(String(e.message || ''))) j = null; else throw e; } // recebedor anterior à 1.6.0
+      atualizou = j ? await sincronizarPorIndice(j, manual) : await sincronizarLegado(manual);
     } catch (e) {
       S.sync.erro = String((e && e.message) || e);
       if (manual) toast('Não atualizou: ' + S.sync.erro, 'erro');
     } finally {
-      S.sync.rodando = false; S.sync.ultimaTentativa = Date.now();
+      S.sync.rodando = false; S.sync.progresso = ''; S.sync.ultimaTentativa = Date.now();
       recomputar(); renderTudo();
     }
     if (atualizou) baixarPendentes(); // arquivos de Projetos dos negócios que o vendedor vai apresentar: baixam sozinhos
+  }
+
+  /** Recebedor 1.6.0: o escritório publica um índice (cada negócio com a sua versão); o aparelho baixa só as faixas em que algo mudou. */
+  async function sincronizarPorIndice(j, manual) {
+    if (Array.isArray(j.avisos)) { S.avisos = j.avisos; DB.put('meta', j.avisos, 'avisos').catch(() => {}); }
+    const antes = S.srv.meta || {};
+    if (j.igual) { // nada mudou no escritório desde a última vez
+      const meta = Object.assign({}, antes, { quando: new Date().toISOString() });
+      await DB.put('meta', meta, 'sync');
+      S.srv = { negocios: S.srv.negocios, visitas: S.srv.visitas, meta };
+      S.sync.aviso = avisoDeRetirada(meta);
+      if (manual) toast('Carteira em dia ✓ (' + S.srv.negocios.length + ' negócio' + (S.srv.negocios.length === 1 ? '' : 's') + ')');
+      return true;
+    }
+    const indice = j.indice;
+    if (!indice) { S.sync.aviso = j.aviso || 'O escritório ainda não publicou a sua carteira.'; if (manual) toast(S.sync.aviso); return false; }
+    if (!L.mesmoVendedor(indice.vendedor, S.vendedor)) { S.sync.aviso = 'A carteira publicada é de outro nome. Confira o seu nome em Config.'; if (manual) toast(S.sync.aviso, 'erro'); return false; }
+    const plano = L.planoSincronizacao(S.srv.negocios, indice, antes);
+    const lotes = L.lotesDeFaixas(plano.faixas, L.SYNC_FAIXAS_POR_PEDIDO);
+    if (plano.visitasMudaram) { if (lotes.length) lotes[lotes.length - 1].push('v'); else lotes.push(['v']); }
+    let baixados = 0, visitasOk = !plano.visitasMudaram;
+    for (let i = 0; i < lotes.length; i++) {
+      S.sync.progresso = '(' + (i + 1) + ' de ' + lotes.length + ')'; renderSyncInfo();
+      const r = await postar({ acao: 'faixas', faixas: lotes[i] });
+      const novos = L.negociosDasFaixas(r.faixas, indice, plano.mudados);
+      const vis = r.faixas && r.faixas.v && Array.isArray(r.faixas.v.visitas) ? r.faixas.v.visitas : null;
+      await DB.aplicarCarteira(novos, [], vis, null); // cada lote já fica salvo: se o sinal cair, a próxima vez continua de onde parou
+      S.srv = { negocios: L.mesclarNegocios(S.srv.negocios, novos, []), visitas: vis || S.srv.visitas, meta: S.srv.meta };
+      if (vis) visitasOk = true;
+      baixados += novos.length;
+    }
+    const tem = {};
+    S.srv.negocios.forEach((n) => { tem[n.id] = true; });
+    const faltam = plano.mudados.filter((id) => !tem[id]);
+    const meta = Object.assign({}, antes, {
+      quando: new Date().toISOString(), geradoEm: indice.gerado_em || '', versaoProc: indice.versao_proc || '', vendedor: S.vendedor, modo: 'permanente',
+      sigIndice: faltam.length || !visitasOk ? '' : String(indice.sig || ''), visV: visitasOk && indice.visitas ? String(indice.visitas.v || '') : (antes.visV || ''),
+      orfaos: plano.orfaos, suspensos: plano.nSuspensos,
+    });
+    await DB.aplicarCarteira([], plano.retirar, null, meta); // só sai o que o escritório retirou (e nunca de uma vez, se parecer erro)
+    S.srv = { negocios: L.mesclarNegocios(S.srv.negocios, [], plano.retirar), visitas: S.srv.visitas, meta };
+    definirOrfaos(meta);
+    S.sync.aviso = faltam.length ? faltam.length + ' negócio(s) ainda não chegaram; tento de novo na próxima atualização.' : avisoDeRetirada(meta);
+    if (manual) {
+      const n = S.srv.negocios.length;
+      toast(faltam.length ? S.sync.aviso : 'Carteira atualizada ✓ (' + n + ' negócio' + (n === 1 ? '' : 's') + (baixados ? ', ' + baixados + ' novo' + (baixados === 1 ? '' : 's') + ' ou alterado' + (baixados === 1 ? '' : 's') : '') + ')');
+    }
+    await limparArquivosLiberados();
+    await limparEntregasObsoletas();
+    return true;
+  }
+
+  /** Recebedor anterior à 1.6.0: só entrega o arquivo antigo (negócios marcados no escritório). O aparelho acrescenta e atualiza, mas nunca apaga. */
+  async function sincronizarLegado(manual) {
+    const j = await postar({ acao: 'carteira' });
+    if (Array.isArray(j.avisos)) { S.avisos = j.avisos; DB.put('meta', j.avisos, 'avisos').catch(() => {}); }
+    if (!(j.carteira && L.mesmoVendedor(j.carteira.vendedor, S.vendedor))) {
+      S.sync.aviso = j.aviso || 'Nada novo do escritório.';
+      if (manual) toast(S.sync.aviso);
+      return false;
+    }
+    const novos = (j.carteira.negocios || []).map(L.negocioDoServidor).filter(Boolean);
+    const visitas = j.carteira.visitas || [];
+    const meta = Object.assign({}, S.srv.meta || {}, { quando: new Date().toISOString(), geradoEm: j.carteira.gerado_em || '', versaoProc: j.carteira.versao_proc || '', vendedor: S.vendedor, modo: 'legado', sigIndice: '', visV: '', orfaos: [], suspensos: 0 });
+    await DB.aplicarCarteira(novos, [], visitas, meta);
+    S.srv = { negocios: L.mesclarNegocios(S.srv.negocios, novos, []), visitas, meta };
+    definirOrfaos(meta);
+    S.sync.aviso = 'O recebedor do escritório ainda é o antigo: o aparelho guarda o que já recebeu, mas só chegam os negócios marcados lá.';
+    if (manual) toast('Carteira atualizada ✓ (' + S.srv.negocios.length + ' negócio' + (S.srv.negocios.length === 1 ? '' : 's') + ')');
+    await limparArquivosLiberados();
+    await limparEntregasObsoletas();
+    return true;
+  }
+
+  /** O vendedor confirma a retirada do aparelho dos negócios que não estão mais na carteira do escritório. */
+  async function retirarOrfaos() {
+    const ids = orfaosNoAparelho();
+    if (!ids.length) return;
+    if (!confirm('Retirar ' + ids.length + ' negócio' + (ids.length === 1 ? '' : 's') + ' deste aparelho? Eles não estão mais na sua carteira no escritório. Nada é apagado no escritório.')) return;
+    const meta = Object.assign({}, S.srv.meta || {}, { orfaos: [], suspensos: 0, sigIndice: '' }); // sigIndice vazio: a próxima atualização confere tudo de novo
+    await DB.aplicarCarteira([], ids, null, meta);
+    S.srv = { negocios: L.mesclarNegocios(S.srv.negocios, [], ids), visitas: S.srv.visitas, meta };
+    definirOrfaos(meta);
+    S.sync.aviso = '';
+    await limparEntregasObsoletas();
+    recomputar(); renderTudo();
+    toast(ids.length + ' negócio' + (ids.length === 1 ? ' retirado' : 's retirados') + ' do aparelho ✓');
+  }
+
+  /** Pede ao navegador que não apague os dados do app quando faltar espaço. */
+  async function pedirProtecao() {
+    if (!(navigator.storage && navigator.storage.persist)) { toast('Este navegador não oferece proteção contra limpeza. Instale o app na tela inicial.', 'erro'); return; }
+    let ok = false;
+    try { ok = await navigator.storage.persist(); } catch (e) { ok = false; }
+    if (ok) toast('Proteção ativada ✓ O navegador não apaga mais os dados do app.');
+    else toast('O navegador não concedeu. Instale o app na tela inicial e use-o com frequência.', 'erro');
+    if (S.tela === 'config') renderConfig();
   }
   const sincronizarSePassou = () => { if (Date.now() - S.sync.ultimaTentativa > SYNC_INTERVALO_MS) sincronizar(); };
 
@@ -1420,7 +1552,7 @@
   async function trocarVendedor(v) {
     const mudou = !!(S.srv.meta && S.srv.meta.vendedor && !L.mesmoVendedor(S.srv.meta.vendedor, v));
     S.vendedor = v; gravarCfg(); atualizarTopo();
-    if (mudou) { try { await DB.limparCarteira(); } catch (e) { /* segue */ } S.srv = { negocios: [], visitas: [], meta: null }; S.avisos = []; S.vistos = {}; S.entregas = {}; recomputar(); renderTudo(); }
+    if (mudou) { try { await DB.limparCarteira(); } catch (e) { /* segue */ } S.srv = { negocios: [], visitas: [], meta: null }; S.avisos = []; S.vistos = {}; S.entregas = {}; definirOrfaos(null); recomputar(); renderTudo(); }
     S.sync.ultimaTentativa = 0;
     sincronizar();
   }
@@ -1460,7 +1592,11 @@
       h('div', { class: 'card' }, h('h2', null, 'Carteira do escritório'),
         h('div', { class: 'ajuda', id: 'cfg-sync-info' }, textoSync()),
         h('div', { class: 'reg-acoes' }, h('button', { class: 'btn', type: 'button', id: 'cfg-sync', onclick: () => { sincronizar(true); } }, '↻ Atualizar carteira agora')),
-        h('p', { class: 'ajuda' }, 'O aparelho se atualiza sozinho com o escritório (status das suas visitas, textos transcritos, avisos de alteração, os negócios da sua carteira e os arquivos de Projetos). Sem sinal, tudo o que já veio continua disponível para consulta.')),
+        h('div', { class: 'ajuda', id: 'cfg-arquivo' }, textoArquivo()),
+        h('p', { class: 'ajuda' }, 'O aparelho guarda todos os negócios da sua carteira, com o histórico, e se atualiza sozinho com o escritório: só baixa o que mudou (edição, inclusão, exclusão ou troca de dono) e só apaga o que o escritório retirou. Sem sinal, tudo o que já veio continua disponível para consulta.')),
+      orfaosNoAparelho().length ? h('div', { class: 'card alerta-acoes', id: 'cfg-orfaos' }, h('h2', null, 'Fora da carteira do escritório (' + orfaosNoAparelho().length + ')'),
+        h('p', { class: 'ajuda' }, 'Estes negócios passaram para outro vendedor ou foram excluídos no escritório (ou o escritório retirou muitos de uma vez e o aparelho preferiu manter). Continuam aqui só para consulta, marcados em cada lista.'),
+        h('div', { class: 'reg-acoes' }, h('button', { class: 'btn perigo', type: 'button', id: 'cfg-retirar-orfaos', onclick: retirarOrfaos }, 'Retirar do aparelho'))) : null,
       h('div', { class: 'card' }, h('h2', null, 'Arquivos de Projetos no aparelho'),
         h('div', { class: 'ajuda', id: 'cfg-entregas' }, ents.length ? ents.length + ' arquivo' + (ents.length > 1 ? 's' : '') + ' · ' + L.fmtBytes(bytesEnt) + '. Abrem sem internet.' : 'Nenhum arquivo baixado ainda.'),
         h('div', { class: 'reg-acoes' }, h('button', { class: 'btn', type: 'button', id: 'cfg-baixar', disabled: S.baixando ? true : null, onclick: () => baixarPendentes(null, true) }, S.baixando ? 'Baixando…' : '⬇ Baixar arquivos de Projetos agora')),
@@ -1486,6 +1622,7 @@
         h('p', { class: 'ajuda' }, 'O link de configuração leva endereço, nome e código de acesso para outro aparelho seu. Não envie para outra pessoa.')),
       h('div', { class: 'card' }, h('h2', null, 'Aparelho'),
         infoArm,
+        h('div', { class: 'reg-acoes' }, h('button', { class: 'btn', type: 'button', id: 'cfg-persistir', onclick: pedirProtecao }, 'Proteger os dados contra limpeza do navegador')),
         h('div', { class: 'ajuda', id: 'cfg-versao' }, 'Versão do app: ' + L.APP_VERSAO),
         S.instalar ? h('button', { class: 'btn', type: 'button', onclick: async () => { S.instalar.prompt(); S.instalar = null; renderConfig(); } }, 'Instalar app na tela inicial') : null,
         h('p', { class: 'ajuda' }, 'Áudios, PDFs e anexos saem do aparelho sozinhos depois que o escritório libera a visita e devolve o texto. Fotos são reduzidas ao anexar (até 1600 px) e vídeos não são aceitos.'))
@@ -1567,6 +1704,7 @@
     try {
       const r = await Promise.all([DB.todos('negocios'), DB.todos('visitas_srv'), DB.get('meta', 'sync'), DB.get('meta', 'avisos'), DB.get('meta', 'avisos_vistos'), DB.todos('entregaveis')]);
       S.srv = { negocios: r[0] || [], visitas: r[1] || [], meta: r[2] || null };
+      definirOrfaos(r[2]);
       S.avisos = Array.isArray(r[3]) ? r[3] : [];
       S.vistos = {};
       (Array.isArray(r[4]) ? r[4] : []).forEach((k) => { S.vistos[k] = true; });
@@ -1611,6 +1749,6 @@
     sincronizar();
   }
 
-  window.__CRM = { S, DB, L, sincronizar, recomputar, iniciarVisita, salvar, baixarPendentes, enviarPendentes, mostrarTela }; // facilita testes e diagnóstico
+  window.__CRM = { S, DB, L, sincronizar, recomputar, iniciarVisita, salvar, baixarPendentes, enviarPendentes, mostrarTela, retirarOrfaos, pedirProtecao }; // facilita testes e diagnóstico
   iniciar();
 })();
