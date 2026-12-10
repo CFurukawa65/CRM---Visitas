@@ -161,6 +161,16 @@ details.card.acumula > summary::-webkit-details-marker { display: none; }
 .acum-item:last-child { border-bottom: 0; }
 .acum-cab { font-size: 12px; color: var(--suave); }
 .acum-item.pendente .acum-cab { color: var(--ambar); }
+/* 2.3.0 — CRM – Ambiental */
+.acum-rec { font-size: 12px; color: var(--verde-escuro); margin-top: 2px; }
+.estado.amb { background: #fde7dc; color: #8a3913; }
+.estado.alerta { background: #fde7dc; color: #8a3913; }
+.amb-sit { margin: 4px 0 8px; }
+.amb-msgs { margin: 8px 0; }
+.amb-msg { padding: 6px 8px; border-left: 3px solid var(--linha); margin: 6px 0; }
+.amb-msg.nova { border-left-color: #c0541e; background: #fff6f1; }
+.card.alerta-amb { border-color: #c0541e; background: #fff8f4; }
+.card.alerta-amb h2 { color: #8a3913; }
 .acum-txt { white-space: pre-wrap; overflow-wrap: anywhere; }
 .neg-com-acao { display: grid; gap: 6px; }
 .neg-com-acao .concluir { justify-self: end; }

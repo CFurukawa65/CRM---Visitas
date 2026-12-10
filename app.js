@@ -60,6 +60,21 @@
   /* ---------- configuração local ---------- */
   const CFG_KEY = 'crmcopasul.cfg';
   function lerCfg() { try { return JSON.parse(localStorage.getItem(CFG_KEY) || '{}'); } catch (e) { return {}; } }
+  /* 2.3.0 — mensagens do Ambiental já vistas neste aparelho: { idNegocio: momento da última vista } */
+  const AMB_VISTO_KEY = 'crmcopasul.ambVisto';
+  let ambVistoCache = null;
+  function ambVisto() {
+    if (ambVistoCache) return ambVistoCache;
+    try { const o = JSON.parse(localStorage.getItem(AMB_VISTO_KEY) || '{}'); ambVistoCache = o && typeof o === 'object' && !Array.isArray(o) ? o : {}; } catch (e) { ambVistoCache = {}; }
+    return ambVistoCache;
+  }
+  function marcarAmbVisto(n) {
+    const ult = L.ultimaMsgAmb(n);
+    const v = ambVisto();
+    if (!ult || (v[n.id] || '') >= ult) return;
+    v[n.id] = ult;
+    try { localStorage.setItem(AMB_VISTO_KEY, JSON.stringify(v)); } catch (e) { /* sem storage: volta a aparecer como nova */ }
+  }
   function gravarCfg() {
     try { localStorage.setItem(CFG_KEY, JSON.stringify({ vendedor: S.vendedor, endpoint: S.endpoint, token: S.token, vendedores: S.vendedores })); } catch (e) { /* sem storage */ }
   }
@@ -876,6 +891,7 @@
         e && !o.semEtapa ? h('span', { class: 'estado' }, L.rotuloEtapa(e)) : null,
         sub ? h('span', { class: 'estado ' + (sub === L.SUB_PRONTO ? 'ok' : 'atencao'), 'data-selo': 'situacao' }, sub) : null,
         nAvisos ? h('span', { class: 'estado atencao', 'data-selo': 'alterado' }, 'alterado pelo escritório') : null,
+        L.mensagensAmbNovas(n, ambVisto()).length ? h('span', { class: 'estado amb', 'data-selo': 'ambiental' }, '📩 mensagem do Ambiental') : null,
         !n.srv ? h('span', { class: 'estado atencao' }, 'aguardando liberação') : null,
         foraDaCarteira(n.id) ? h('span', { class: 'estado atencao', 'data-selo': 'fora' }, 'fora da carteira do escritório') : null,
         n.srv && n.naoLiberadas.length ? h('span', { class: 'estado atencao' }, n.naoLiberadas.length + ' visita' + (n.naoLiberadas.length > 1 ? 's' : '') + ' não liberada' + (n.naoLiberadas.length > 1 ? 's' : '')) : null,
@@ -914,6 +930,7 @@
         nAbertas ? h('button', { class: 'link', type: 'button', id: 'btn-ultimas-acoes', onclick: () => { S.filtro = { busca: '', municipio: '', etapa: '', vencidas: false, ultimas: true }; mostrarTela('lista'); } },
           'Últimas ações abertas: ' + nAbertas) : null),
       cardAvisos(avisosPend(), { id: 'card-avisos', titulo: 'Avisos do escritório', comNegocio: true, limite: 5 }),
+      cardMsgAmbiental(),
       emAndamento ? h('div', { class: 'card em-andamento', id: 'card-andamento' }, h('h2', null, 'Visita em andamento'), h('div', null, nomeAndamento),
         h('div', { class: 'reg-acoes' }, h('button', { class: 'btn primario pequeno', type: 'button', id: 'btn-continuar', onclick: () => iniciarVisita(S.draft.negocioSel, S.draft.destino) }, 'Continuar'),
           h('button', { class: 'btn pequeno perigo', type: 'button', onclick: () => { descartarVisita(); } }, 'Descartar'))) : null,
@@ -927,6 +944,17 @@
       cont[''] ? h('button', { type: 'button', class: 'etapa-card sem-etapa', 'data-etapa': '', onclick: () => abrirEtapa('') },
         h('span', { class: 'etapa-nome' }, 'Sem etapa definida'), h('span', { class: 'etapa-cont' }, String(cont['']))) : null,
       !S.lista.length ? listaVazia('Nenhum negócio ainda. Toque em Prospecção para criar o primeiro, ou aguarde o escritório enviar a sua carteira.') : null);
+  }
+
+  /** Funil: negócios com mensagem nova do Ambiental (2.3.0). */
+  function cardMsgAmbiental() {
+    const lista = L.negociosComMsgAmb(S.lista, ambVisto());
+    if (!lista.length) return null;
+    return h('div', { class: 'card alerta-amb', id: 'card-amb' }, h('h2', null, '📩 Mensagem nova do Ambiental (' + lista.length + ')'),
+      lista.slice(0, 5).map((n) => { const m = L.mensagensAmbNovas(n, ambVisto())[0];
+        return h('button', { type: 'button', class: 'linha-acao', 'data-id': n.id, onclick: () => abrirFicha(n.id, 'funil') },
+          h('strong', null, L.rotuloNegocio(n)), h('span', null, (m.de ? m.de + ' · ' : '') + m.quando)); }),
+      lista.length > 5 ? h('button', { class: 'link', type: 'button', id: 'btn-amb-todas', onclick: () => { S.filtro = { busca: '', municipio: '', etapa: '', vencidas: false, ultimas: false, ambNovas: true }; mostrarTela('lista'); } }, 'Ver todas (' + lista.length + ')') : null);
   }
 
   /* ---------- tela: uma etapa do funil ---------- */
@@ -1017,17 +1045,44 @@
       cc ? h('div', { class: 'estado ok', id: 'acao-concluida' }, '✓ Concluída' + (cc.pendente ? ' — aguardando envio ao escritório' : (cc.em ? ' em ' + cc.em : '') + (cc.por ? ' por ' + cc.por : '')))
         : h('div', { class: 'reg-acoes' }, botaoConcluir(n)));
   }
+  /** Ficha: situação no CRM – Ambiental, mensagens e anotações (com quem recebeu). Marca as mensagens como vistas. (2.3.0) */
+  const TOM_AMB = { 'Novo': 'atencao', 'Recebido': 'ok', 'Em andamento': 'atencao', 'Aguardando vendedor': 'alerta', 'Concluído': 'ok' };
+  function cardAmbientalFicha(n) {
+    const notas = L.notasDoNegocio(n, 'ambiental');
+    const a = n.amb;
+    if (!notas.length && !a) return null;
+    const novas = L.mensagensAmbNovas(n, ambVisto());
+    const idsNovas = {};
+    novas.forEach((m) => { idsNovas[m.id + '|' + m.em] = true; });
+    const resp = acoesDoNegocio(n).find((x) => x.atualizar);
+    let sit = null;
+    if (a && a.situacao) {
+      const det = a.situacao === 'Novo' ? 'aguardando a equipe do Ambiental receber'
+        : (a.por ? 'por ' + a.por : '') + (a.desde ? (a.por ? ' · ' : '') + a.desde : '');
+      sit = h('div', { class: 'amb-sit', id: 'amb-situacao' }, h('span', { class: 'estado ' + (TOM_AMB[a.situacao] || ''), 'data-amb': a.situacao }, a.situacao), det ? ' ' + det : '',
+        a.resposta ? h('div', { class: 'ajuda' }, 'Sua anotação mais recente ainda não foi recebida pelo Ambiental.') : null);
+    } else if (notas.some((x) => x.pendente)) sit = h('div', { class: 'ajuda', id: 'amb-situacao' }, 'Aguardando o envio ao escritório.');
+    const card = h('div', { class: 'card', id: 'ficha-ambiental' }, h('h2', null, 'Ambiental'), sit,
+      a && a.mensagens.length ? h('div', { class: 'amb-msgs', id: 'amb-msgs' }, h('div', { class: 'acum-tit' }, 'Mensagens do Ambiental (a mais recente primeiro)'),
+        a.mensagens.map((m) => h('div', { class: 'amb-msg' + (idsNovas[m.id + '|' + m.em] ? ' nova' : '') },
+          h('div', { class: 'acum-cab' }, m.quando + (m.de ? ' · ' + m.de : '') + (idsNovas[m.id + '|' + m.em] ? ' · nova' : '')), h('div', { class: 'acum-txt' }, m.texto)))) : null,
+      resp ? h('div', { class: 'reg-acoes' }, h('button', { class: 'btn primario', type: 'button', id: 'btn-responder-amb', onclick: () => iniciarVisita(n.id, resp.destino, { abrir: 'ambiental' }) }, 'Responder ao Ambiental'))
+        : h('div', { class: 'ajuda' }, 'Para responder, escolha a etapa do negócio (Funil) e use a caixa “Informação para o Ambiental”.'),
+      notas.length ? h('div', { class: 'acum-ant' }, h('div', { class: 'acum-tit' }, 'Informação para o Ambiental (' + notas.length + ')'), notas.map(linhaNota)) : null);
+    marcarAmbVisto(n);
+    return card;
+  }
   function cardNotasFicha(n, key, titulo) {
     const lista = L.notasDoNegocio(n, key);
     if (!lista.length) return null;
     return h('div', { class: 'card', id: 'ficha-' + key }, h('h2', null, titulo + ' (' + lista.length + ')'), lista.map(linhaNota));
   }
 
-  const filtroAtivo = () => !!(S.filtro.busca || S.filtro.municipio || S.filtro.etapa || S.filtro.vencidas || S.filtro.ultimas);
+  const filtroAtivo = () => !!(S.filtro.busca || S.filtro.municipio || S.filtro.etapa || S.filtro.vencidas || S.filtro.ultimas || S.filtro.ambNovas);
   function renderItensLista() {
     const caixa = document.getElementById('lista-itens');
     if (!caixa) return;
-    const vistos = L.filtrarNegocios(S.lista, S.filtro);
+    const vistos = L.filtrarNegocios(S.lista, Object.assign({}, S.filtro, { ambVisto: ambVisto() }));
     const cont = document.getElementById('lista-contagem');
     const lim = document.getElementById('btn-limpar-filtros');
     if (lim) lim.hidden = !filtroAtivo();
@@ -1049,11 +1104,14 @@
     selEt.value = S.filtro.etapa;
     const chkU = h('input', { type: 'checkbox', id: 'f-ultimas', checked: S.filtro.ultimas ? true : null, onchange: (e) => { S.filtro.ultimas = e.target.checked; renderLista(); } });
     const chkV = h('input', { type: 'checkbox', id: 'f-vencidas', checked: S.filtro.vencidas ? true : null, onchange: (e) => { S.filtro.vencidas = e.target.checked; renderLista(); } });
+    const temAmb = !!S.filtro.ambNovas || L.negociosComMsgAmb(S.lista, ambVisto()).length > 0;
+    const chkA = temAmb ? h('input', { type: 'checkbox', id: 'f-amb', checked: S.filtro.ambNovas ? true : null, onchange: (e) => { S.filtro.ambNovas = e.target.checked; renderLista(); } }) : null;
     montar(raiz,
       h('div', { class: 'card filtros' }, busca,
         h('div', { class: 'filtros-linha' }, selMun, selEt),
         h('label', { class: 'check pequeno' }, chkV, h('span', null, 'Só ações vencidas ou de hoje')),
         h('label', { class: 'check pequeno' }, chkU, h('span', null, 'Últimas ações (abertas: vencidas, hoje, próximas, sem data)')),
+        chkA ? h('label', { class: 'check pequeno' }, chkA, h('span', null, 'Só com mensagem nova do Ambiental')) : null,
         h('button', { class: 'link', type: 'button', id: 'btn-limpar-filtros', hidden: !filtroAtivo(), onclick: () => { S.filtro = { busca: '', municipio: '', etapa: '', vencidas: false, ultimas: false }; renderLista(); } }, 'Limpar filtros')),
       h('div', { class: 'ajuda', id: 'lista-contagem' }),
       h('div', { id: 'lista-itens', class: 'lista-itens' }));
@@ -1128,7 +1186,7 @@
       cardAcaoFicha(n),
       situacao.length ? h('div', { class: 'card', id: 'ficha-situacao' }, h('h2', null, 'Situação'), situacao) : null,
       conversa.length ? h('div', { class: 'card', id: 'ficha-conversa' }, h('h2', null, 'Última conversa'), conversa) : null,
-      cardNotasFicha(n, 'ambiental', 'Informação para o Ambiental'),
+      cardAmbientalFicha(n),
       cardNotasFicha(n, 'detalhes_cliente', 'Detalhes do cliente'),
       n.naoLiberadas.length ? h('div', { class: 'card', id: 'ficha-nao-liberadas' }, h('h2', null, 'Suas visitas ainda não liberadas'),
         n.naoLiberadas.map((r) => { const st = L.statusVisita(r, srvVisitasPorId()[r.id]); return h('div', { class: 'lin' }, h('span', { class: 'k' }, new Date(r.criadoEm).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' })), h('span', { class: 'v' }, h('span', { class: 'estado ' + st.tom }, st.texto))); })) : null,
@@ -1137,7 +1195,7 @@
   }
 
   /* ---------- tela: formulário da etapa (novo negócio, avançar, atualizar, reativar, arquivar…) ---------- */
-  function iniciarVisita(id, destino) {
+  function iniciarVisita(id, destino, opc) {
     const mudou = !!S.draft.negocioSel && (S.draft.negocioSel !== id || S.draft.destino !== destino);
     if (mudou && draftTemConteudo() && !confirm('Há uma visita em andamento. Descartar e começar esta?')) return;
     if (!S.draft.negocioSel || mudou) {
@@ -1149,9 +1207,11 @@
       if (n && n.telefone) { S.draft.texto.telefone = n.telefone; S.draft.telefoneInicial = n.telefone; }
       agendarRascunho();
     }
+    if (opc && opc.abrir) { (S.draft.abertos || (S.draft.abertos = {}))[opc.abrir] = true; agendarRascunho(); }
     if (['funil', 'etapa', 'lista', 'ficha'].indexOf(S.tela) >= 0) S.visitaDe = S.tela;
     mostrarTela('visita');
     iniciarGPS();
+    if (opc && opc.abrir) setTimeout(() => { const el = document.getElementById('acum-' + opc.abrir); if (el && el.scrollIntoView) el.scrollIntoView({ block: 'start' }); }, 0);
   }
   async function sairDaVisita() {
     if (S.rec) await pararGravacao();
@@ -1208,12 +1268,13 @@
 
   /* ---------- caixas recolhidas no fim do formulário: anotações que se acumulam no negócio (2.2.0) ---------- */
   const NOTAS_ACUMULA = {
-    ambiental: 'Vai para a equipe do Ambiental. Fica guardado no negócio, com data e autor, até o CRM – Ambiental entrar em operação. Cada anotação se soma às anteriores (nada é apagado). Gravação de até 6 minutos.',
+    ambiental: 'Vai para a equipe do Ambiental (CRM – Ambiental) quando o escritório processar o envio — em até 10 minutos. Você vê aqui quem recebeu e as mensagens deles. Cada anotação se soma às anteriores (nada é apagado). Gravação de até 6 minutos.',
     detalhes_cliente: 'Só você, o administrador e o escritório veem (não vai para Projetos nem para o Ambiental). Cada anotação se soma às anteriores, com data e autor. Gravação de até 4 minutos.',
   };
   const linhaNota = (x) => h('div', { class: 'acum-item' + (x.pendente ? ' pendente' : '') },
     h('div', { class: 'acum-cab' }, (x.quando || '') + (x.por ? ' · ' + x.por : '') + (x.pendente ? ' · aguardando o escritório' : '')),
-    h('div', { class: 'acum-txt' }, x.texto));
+    h('div', { class: 'acum-txt' }, x.texto),
+    x.rec ? h('div', { class: 'acum-rec' }, '✓ Recebido pelo Ambiental: ' + x.rec.por + (x.rec.quando ? ' em ' + x.rec.quando : '')) : null);
   /** Caixa recolhida: nunca vem preenchida; o que for gravado ou digitado vira uma NOVA anotação. As anteriores aparecem embaixo. */
   function cardAcumula(def, n) {
     const key = def.key;

@@ -1,4 +1,5 @@
-/* logic.js — regras puras do app CRM Copasul do vendedor (sem DOM). 2.2.0 — funil de 8 etapas; anexos para a engenharia (PDF, Office, DWG…),
+/* logic.js — regras puras do app CRM Copasul do vendedor (sem DOM). 2.3.0 — CRM – Ambiental: situação, quem recebeu e mensagens do Ambiental na ficha.
+ * 2.2.0 — funil de 8 etapas; anexos para a engenharia (PDF, Office, DWG…),
  * anotações que se acumulam (Ambiental e Detalhes do cliente) e "Últimas ações" com o botão Concluída.
  * Roda no navegador (window.Logic) e no node (module.exports), para poder ser testado.
  * Espelha o Processador 4.0.0: nomes das etapas, regra da situação em Projetos e lista de campos (um teste confere). */
@@ -8,7 +9,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  const APP_VERSAO = '2.2.0';
+  const APP_VERSAO = '2.3.0';
   const MESES = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
 
   /* ---------- funil: as 8 etapas (nomes oficiais, iguais aos do Processador) ---------- */
@@ -576,7 +577,31 @@
     return o;
   }
   const notasDoServidor = (l) => (Array.isArray(l) ? l : []).filter((x) => x && typeof x === 'object').slice(0, 200)
-    .map((x) => ({ quando: String(x.quando || ''), por: String(x.por || ''), texto: String(x.texto || ''), pendente: false }));
+    .map((x) => {
+      const o = { quando: String(x.quando || ''), por: String(x.por || ''), texto: String(x.texto || ''), pendente: false };
+      if (x.rec && typeof x.rec === 'object' && x.rec.por) o.rec = { por: String(x.rec.por), quando: String(x.rec.quando || '') };
+      return o;
+    });
+
+  /* ---------- CRM – Ambiental (2.3.0) ---------- */
+  const SITUACOES_AMB = ['Novo', 'Recebido', 'Em andamento', 'Aguardando vendedor', 'Concluído'];
+  /** O que o escritório mandou sobre o Ambiental: { situacao, por, desde, novas, resposta, mensagens: [{ id, em, quando, de, texto }] } ou null. */
+  function ambDoServidor(a) {
+    if (!a || typeof a !== 'object' || Array.isArray(a)) return null;
+    const situacao = SITUACOES_AMB.indexOf(a.situacao) >= 0 ? a.situacao : '';
+    const mensagens = (Array.isArray(a.mensagens) ? a.mensagens : []).filter((m) => m && typeof m === 'object' && m.texto).slice(0, 40)
+      .map((m) => ({ id: String(m.id || ''), em: String(m.em || ''), quando: String(m.quando || ''), de: String(m.de || ''), texto: String(m.texto) }));
+    if (!situacao && !mensagens.length) return null;
+    return { situacao, por: String(a.por || ''), desde: String(a.desde || ''), novas: Number(a.novas) > 0 ? Math.floor(Number(a.novas)) : 0, resposta: a.resposta === true, mensagens };
+  }
+  /** Mensagens do Ambiental que o vendedor ainda não viu (visto: { idNegocio: 'yyyy-MM-dd HH:mm:ss' da última vista }). */
+  function mensagensAmbNovas(n, visto) {
+    const ult = (visto && n && visto[n.id]) || '';
+    return n && n.amb ? n.amb.mensagens.filter((m) => m.em > ult) : [];
+  }
+  const negociosComMsgAmb = (lista, visto) => lista.filter((n) => mensagensAmbNovas(n, visto).length > 0);
+  /** Momento da mensagem mais recente do negócio (para marcar como vista ao abrir a ficha). */
+  const ultimaMsgAmb = (n) => (n && n.amb ? n.amb.mensagens.reduce((m, x) => (x.em > m ? x.em : m), '') : '');
   const acaoDoServidor = (a) => (a && typeof a === 'object' && a.status === ACAO_CONCLUIDA
     ? { status: ACAO_CONCLUIDA, em: String(a.em || ''), por: String(a.por || ''), ref: String(a.ref || '') } : null);
   function quandoLocal(iso) {
@@ -678,14 +703,14 @@
         campos: Object.assign({}, n.campos || {}), projeto: n.projeto || null, entrega: n.entrega || null, solicitadoEm: n.solicitado_em || '',
         historico: n.historico || [], nVisitas: n.n_visitas || 0, primeira: n.primeira || '', ultima: n.ultima || '',
         srv: true, provisorio: false, regs: [], ultimaMs: parseQuando(n.ultima),
-        notas: { ambiental: notasDoServidor(n.ambiental), detalhes_cliente: notasDoServidor(n.detalhes_cliente) }, acao: acaoDoServidor(n.acao),
+        notas: { ambiental: notasDoServidor(n.ambiental), detalhes_cliente: notasDoServidor(n.detalhes_cliente) }, acao: acaoDoServidor(n.acao), amb: ambDoServidor(n.amb),
         acaoLocal: null, pendentes: { ambiental: [], detalhes_cliente: [] } };
     });
     registros.slice().sort((a, b) => Date.parse(a.criadoEm) - Date.parse(b.criadoEm)).forEach((r) => {
       const id = alias[r.negocioId] && srvPorId[alias[r.negocioId]] ? alias[r.negocioId] : r.negocioId;
       const it = itens[id] || (itens[id] = { id, cliente: '', fazenda: '', municipio: '', telefone: '', gps: null, campos: {}, projeto: null, entrega: null, solicitadoEm: '', historico: [], nVisitas: 0, primeira: '', ultima: '',
         srv: false, provisorio: String(id).indexOf('PRV-') === 0, regs: [], ultimaMs: 0,
-        notas: { ambiental: [], detalhes_cliente: [] }, acao: null, acaoLocal: null, pendentes: { ambiental: [], detalhes_cliente: [] } });
+        notas: { ambiental: [], detalhes_cliente: [] }, acao: null, amb: null, acaoLocal: null, pendentes: { ambiental: [], detalhes_cliente: [] } });
       it.regs.push(r);
       if (!it.srv) {
         const ident = r.identificacao || {};
@@ -728,6 +753,7 @@
       if (f.municipio && semAcento(n.municipio) !== semAcento(f.municipio)) return false;
       if (f.etapa && etapaDe(n) !== canonEtapa(f.etapa)) return false;
       if (f.vencidas && !(acaoVencida((n.campos || {}).proxima_acao_data, hoje) && acaoAberta(n, hoje))) return false;
+      if (f.ambNovas && !mensagensAmbNovas(n, f.ambVisto).length) return false;
       if (termos.length) {
         const palha = semAcento([n.cliente, n.fazenda, n.municipio, n.telefone, String(n.telefone || '').replace(/\D/g, '')].join(' '));
         if (!termos.every((t) => palha.indexOf(t) >= 0)) return false;
@@ -1018,5 +1044,6 @@
     avisosPendentes, avisosDoNegocio, quandoAviso, textoAviso,
     EXT_ENGENHARIA, classificarArquivo, erroConteudo, nomesNoZip,
     ACUMULA, ACAO_CONCLUIDA, refAcao, acaoDoNegocio, acaoAberta, ultimasAcoes, notasDoNegocio, semAcumula,
+    SITUACOES_AMB, ambDoServidor, mensagensAmbNovas, negociosComMsgAmb, ultimaMsgAmb,
   };
 });
