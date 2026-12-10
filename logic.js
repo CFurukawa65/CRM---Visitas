@@ -1,4 +1,5 @@
-/* logic.js — regras puras do app CRM Copasul do vendedor (sem DOM). 2.0.0 — funil de 8 etapas.
+/* logic.js — regras puras do app CRM Copasul do vendedor (sem DOM). 2.2.0 — funil de 8 etapas; anexos para a engenharia (PDF, Office, DWG…),
+ * anotações que se acumulam (Ambiental e Detalhes do cliente) e "Últimas ações" com o botão Concluída.
  * Roda no navegador (window.Logic) e no node (module.exports), para poder ser testado.
  * Espelha o Processador 4.0.0: nomes das etapas, regra da situação em Projetos e lista de campos (um teste confere). */
 (function (root, factory) {
@@ -7,7 +8,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  const APP_VERSAO = '2.1.0';
+  const APP_VERSAO = '2.2.0';
   const MESES = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
 
   /* ---------- funil: as 8 etapas (nomes oficiais, iguais aos do Processador) ---------- */
@@ -94,7 +95,8 @@
 
   /* ---------- definição dos campos ----------
    * tipo: texto_voz | texto | telefone | voz (voz OU digitado) | opcoes | estrelas | mes | data | sim_nao | multi | valor | arquivo
-   * max: duração máxima da gravação (s). numero: grava como número. grupo: ident (só negócio novo) | campo | sistema (o app só mostra) | legado.
+   * acumula: cada anotação vira uma entrada (data e autor) no negócio — nunca substitui a anterior.
+ * max: duração máxima da gravação (s). numero: grava como número. grupo: ident (só negócio novo) | campo | sistema (o app só mostra) | legado.
    * key/tipo/rotulo dos campos (fora ident e arquivo) são iguais aos do Processador — um teste confere. */
   const CAMPOS = [
     // identificação (negócio novo): cliente e fazenda só digitados; município digitado OU por voz; telefone sempre digitado e opcional
@@ -112,6 +114,9 @@
     { key: 'participantes', grupo: 'campo', tipo: 'voz', rotulo: 'Participantes da reunião', exemplo: 'Ex.: Valdemir, o filho Marcos e o gerente da fazenda', max: 360 },
     { key: 'concorrente_nome', grupo: 'campo', tipo: 'voz', rotulo: 'Qual concorrente?', exemplo: 'Ex.: Bauer', max: 60, mostrarSe: { key: 'concorrente', igual: 'sim' } },
     { key: 'pagamento_detalhe', grupo: 'campo', tipo: 'voz', rotulo: 'Detalhe do pagamento', exemplo: 'Ex.: Financiamento BB, entrada de 20%', max: 360 },
+    // anotações que se acumulam (em todas as etapas, recolhidas no fim do formulário)
+    { key: 'ambiental', grupo: 'campo', tipo: 'voz', acumula: true, rotulo: 'Informação para o Ambiental', exemplo: 'Ex.: Outorga do poço vence em março; o cliente tem dúvida sobre a reserva legal', max: 360 },
+    { key: 'detalhes_cliente', grupo: 'campo', tipo: 'voz', acumula: true, rotulo: 'Detalhes do cliente', exemplo: 'Ex.: Prefere reunião cedo; quem decide a parte técnica é o filho', max: 240 },
     // seleções, datas, valores
     { key: 'captacao', grupo: 'campo', tipo: 'opcoes', rotulo: 'Captação', opcoes: asOpcoes(CAPTACOES) },
     { key: 'previsao_contato', grupo: 'campo', tipo: 'data', rotulo: 'Previsão de contato' },
@@ -133,6 +138,8 @@
     // o app só mostra (quem decide é o funil / Projetos)
     { key: 'etapa', grupo: 'sistema', tipo: 'opcoes', rotulo: 'Etapa do funil', opcoes: ETAPAS },
     { key: 'substatus', grupo: 'sistema', tipo: 'opcoes', rotulo: 'Situação em Projetos', opcoes: asOpcoes([SUB_AGUARDANDO, SUB_PRONTO]) },
+    { key: 'acao_status', grupo: 'sistema', tipo: 'opcoes', rotulo: 'Situação da próxima ação', opcoes: asOpcoes(['Concluída']) },
+    { key: 'acao_ref', grupo: 'sistema', tipo: 'texto', rotulo: 'Ação concluída (referência)' },
     // arquivo (não entra na conferência com o Processador)
     { key: 'pdf', grupo: 'campo', tipo: 'arquivo', rotulo: 'PDF do projeto (planilha do orçamento)' },
     // legado: estimativas da 1.x; continuam legíveis na ficha e no histórico
@@ -145,14 +152,15 @@
 
   /* ---------- formulário de cada etapa ----------
    * itens: ordem na tela. obrig: exige preenchimento. rotulo: texto próprio da etapa. sempre: aparece mesmo com mostrarSe.
-   * gps: bloco de local (GPS ou coordenada manual). anexos: KML/KMZ/fotos para a engenharia. entregaveis: arquivos recebidos de Projetos.
-   * proposta: PDF/planilha da proposta ('opcional' ou true = bloco em destaque). anexosObrig: exige ≥1 KML/KMZ ou foto ao entrar na etapa. */
+   * gps: bloco de local (GPS ou coordenada manual). anexos: KML/KMZ, fotos e arquivos (PDF, Office, DWG, DXF, CSV, TXT) para a engenharia. entregaveis: arquivos recebidos de Projetos.
+   * proposta: PDF/planilha da proposta ('opcional' ou true = bloco em destaque). anexosObrig: exige ≥1 anexo para a engenharia ao entrar na etapa.
+   * recolhido: caixa recolhida no fim do formulário (anotações que se acumulam). */
   const FORMS = {
     'Prospecção': { gps: true, itens: [
       { k: 'captacao' }, { k: 'previsao_contato' }, { k: 'observacoes', rotulo: 'Observações' },
     ] },
     'Oportunidade Mapeada': { gps: true, itens: [
-      { k: 'data_visita_prevista' }, { k: 'responsavel' }, { k: 'tipo_sistema' }, { k: 'segmentacao' },
+      { k: 'responsavel' }, { k: 'tipo_sistema' }, { k: 'segmentacao' },
       { k: 'assunto', rotulo: 'Informações coletadas' }, { k: 'proxima_acao' }, { k: 'proxima_acao_data' },
     ] },
     'Projetos': { gps: true, anexos: true, anexosObrig: true, itens: [
@@ -182,6 +190,9 @@
       { k: 'assunto', obrig: true, rotulo: 'Motivo do arquivamento' }, { k: 'proxima_acao_data', rotulo: 'Previsão de retorno' },
     ] },
   };
+
+  // 10/dez: em TODAS as etapas, por último e recolhidas — Ambiental e Detalhes do cliente (o que for anotado se acumula no negócio)
+  Object.keys(FORMS).forEach((e) => { FORMS[e].itens = FORMS[e].itens.concat([{ k: 'ambiental', recolhido: true }, { k: 'detalhes_cliente', recolhido: true }]); });
 
   const formDaEtapa = (etapa) => FORMS[etapa] || { itens: [] };
 
@@ -309,8 +320,91 @@
   /** Nome do arquivo no pacote: anexo_01.kml, anexo_02.jpg… (só caracteres aceitos pelo recebedor). */
   function nomeAnexoPacote(i, tipo, nomeOriginal, mime) {
     const o = String(nomeOriginal || '').toLowerCase();
-    let ext = tipo === 'foto' ? 'jpg' : tipo === 'kml' ? (/\.kmz$/.test(o) ? 'kmz' : 'kml') : /\.csv$/.test(o) ? 'csv' : /\.xls$/.test(o) && !/\.xlsx$/.test(o) ? 'xls' : 'xlsx';
+    let ext = tipo === 'engenharia' ? extDe(o) : tipo === 'foto' ? 'jpg' : tipo === 'kml' ? (/\.kmz$/.test(o) ? 'kmz' : 'kml') : /\.csv$/.test(o) ? 'csv' : /\.xls$/.test(o) && !/\.xlsx$/.test(o) ? 'xls' : 'xlsx';
     return 'anexo_' + (i < 9 ? '0' : '') + (i + 1) + '.' + ext;
+  }
+
+  /* ---------- "📎 Anexar arquivos" para a engenharia (2.2.0) — as mesmas regras do recebedor e do app do escritório ---------- */
+  const EXT_ENGENHARIA = ['pdf', 'docx', 'xlsx', 'pptx', 'dwg', 'dxf', 'csv', 'txt'];
+  const MIME_ENGENHARIA = {
+    pdf: 'application/pdf', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    dwg: 'application/acad', dxf: 'image/vnd.dxf', csv: 'text/csv', txt: 'text/plain',
+  };
+  const extDe = (nome) => (/\.([a-z0-9]{1,8})$/.exec(String(nome || '').toLowerCase()) || ['', ''])[1];
+  const TIPOS_ACEITOS = 'PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx), DWG, DXF, CSV, TXT, KML/KMZ e fotos';
+  /**
+   * Arquivo escolhido em "Anexar arquivos": { tipo: 'kml' | 'foto' | 'engenharia', ext, mime } ou { erro }.
+   * Recusa o que pode comprometer a segurança: vídeo, compactados, Office antigo ou com macro, páginas da web/SVG, programas e scripts.
+   */
+  function classificarArquivo(nome, mime, bytes) {
+    const ext = extDe(nome), m = String(mime || '').toLowerCase();
+    if (ehVideo(nome, mime)) return { erro: 'vídeo não é aceito. Anexe fotos da área.' };
+    if (/^(zip|zipx|rar|7z|tar|gz|tgz|bz2|xz|cab|iso|arj|lz|lzh)$/.test(ext) || /zip|rar|7z|compressed/.test(m)) return { erro: 'arquivo compactado (zip, rar, 7z…) não é aceito. Envie os arquivos soltos.' };
+    if (/^(doc|dot|xls|xlt|ppt|pot|pps|rtf)$/.test(ext)) return { erro: 'formato antigo do Office não é aceito por segurança. Salve como .docx, .xlsx ou .pptx (ou em PDF).' };
+    if (/^(docm|dotm|xlsm|xltm|xlsb|xlam|pptm|potm|ppsm|ppam|sldm)$/.test(ext)) return { erro: 'arquivo do Office com macro não é aceito. Salve sem macros (.docx, .xlsx ou .pptx).' };
+    if (/^(html?|xhtml|mht|mhtml|hta|svg|svgz|xml|xsl)$/.test(ext) || /html|svg/.test(m)) return { erro: 'página da web ou SVG não é aceito por segurança. Envie em PDF.' };
+    if (/^(exe|msi|msp|bat|cmd|com|scr|pif|cpl|dll|sys|jar|apk|aab|app|dmg|pkg|deb|rpm|sh|bash|zsh|ps1|psm1|vbs|vbe|js|jse|mjs|cjs|wsf|wsh|py|pl|rb|php|lnk|url|reg|inf|gadget|msc|appx|msix|iqy|slk|scf)$/.test(ext)) return { erro: 'programa ou script não é aceito por segurança.' };
+    if (ext === 'kml' || ext === 'kmz') return bytes > MAX_KML_BYTES ? { erro: 'o KML/KMZ passa de 8 MB.' } : { tipo: 'kml', ext, mime: m || 'application/octet-stream' };
+    if (/^(jpe?g|png|webp|heic|heif|gif|bmp)$/.test(ext) || (!ext && /^image\//.test(m))) return { tipo: 'foto', ext, mime: 'image/jpeg' };
+    if (EXT_ENGENHARIA.indexOf(ext) < 0) return { erro: 'tipo de arquivo não aceito. Aceitos: ' + TIPOS_ACEITOS + '.' };
+    if (bytes > MAX_ARQUIVO_BYTES) return { erro: 'o arquivo passa de 12 MB.' };
+    return { tipo: 'engenharia', ext, mime: MIME_ENGENHARIA[ext] };
+  }
+  /** Nomes dos itens de um ZIP (Office .docx/.xlsx/.pptx, KMZ): pelo diretório central; sem ele, pelos cabeçalhos locais. */
+  function nomesNoZip(b) {
+    const u16 = (i) => b[i] | (b[i + 1] << 8);
+    const u32 = (i) => (b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24)) >>> 0;
+    const texto = (i, n) => { let s = ''; for (let k = 0; k < n && i + k < b.length; k++) s += String.fromCharCode(b[i + k]); return s; };
+    const out = [];
+    for (let i = b.length - 22; i >= 0 && i >= b.length - 65557; i--) {
+      if (u32(i) !== 0x06054b50) continue;
+      let p = u32(i + 16);
+      const total = u16(i + 10);
+      for (let k = 0; k < total && p + 46 <= b.length && u32(p) === 0x02014b50; k++) {
+        const ln = u16(p + 28);
+        out.push(texto(p + 46, ln));
+        p += 46 + ln + u16(p + 30) + u16(p + 32);
+      }
+      break;
+    }
+    if (out.length) return out;
+    for (let p = 0; p + 30 <= b.length && out.length < 5000;) {
+      if (u32(p) !== 0x04034b50) { p++; continue; }
+      const ln = u16(p + 26);
+      out.push(texto(p + 30, ln));
+      p += 30 + ln;
+    }
+    return out;
+  }
+  /**
+   * Confere o começo do arquivo com a extensão (como o recebedor) e recusa Office com macro, objeto embutido ou ActiveX.
+   * bytes: Uint8Array do arquivo. Devolve '' (ok) ou o motivo da recusa.
+   */
+  function erroConteudo(ext, bytes) {
+    const b = bytes || new Uint8Array(0);
+    const ascii = (ini, fim) => { let s = ''; for (let i = ini; i < Math.min(fim, b.length); i++) s += String.fromCharCode(b[i]); return s; };
+    const zip = b.length > 4 && b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04;
+    const ole = b.length > 8 && b[0] === 0xd0 && b[1] === 0xcf && b[2] === 0x11 && b[3] === 0xe0;
+    const semNulo = () => { for (let i = 0; i < Math.min(b.length, 8192); i++) if (b[i] === 0) return false; return true; };
+    const naoConfere = 'o conteúdo não confere com a extensão .' + ext + ' — não foi anexado.';
+    if (!b.length) return 'o arquivo está vazio.';
+    if (ext === 'pdf') return ascii(0, 1024).indexOf('%PDF') >= 0 ? '' : naoConfere;
+    if (ext === 'docx' || ext === 'xlsx' || ext === 'pptx') {
+      if (!zip) return naoConfere;
+      const nomes = nomesNoZip(b);
+      const pasta = { docx: 'word/', xlsx: 'xl/', pptx: 'ppt/' }[ext];
+      if (!nomes.some((x) => x.indexOf(pasta) === 0)) return naoConfere;
+      if (nomes.some((x) => /vbaproject|vbadata|\/embeddings\/|activex|macrosheets|oleobject/i.test(x))) return 'arquivo do Office com macro, objeto embutido ou ActiveX não é aceito por segurança. Salve uma cópia sem esses itens (ou em PDF).';
+      return '';
+    }
+    if (ext === 'kmz') return zip ? '' : naoConfere;
+    if (ext === 'kml') { const t = ascii(0, 8192); return semNulo() && /<kml[\s>]/i.test(t) && !/<!entity/i.test(t) ? '' : naoConfere; }
+    if (ext === 'dwg') return /^AC\d{4}/.test(ascii(0, 6)) ? '' : naoConfere;
+    if (ext === 'dxf') return /^\s*0\s+SECTION/.test(ascii(0, 200)) || ascii(0, 18) === 'AutoCAD Binary DXF' ? '' : naoConfere;
+    if (ext === 'txt') return semNulo() && !/<\s*(script|html|\?php)/i.test(ascii(0, 4096)) ? '' : naoConfere;
+    if (ext === 'csv') { const t = ascii(0, 2); return semNulo() && t.charAt(0) !== '<' && !zip && !ole && t !== 'MZ' ? '' : naoConfere; }
+    return '';
   }
 
   /* ---------- nomes ---------- */
@@ -401,7 +495,7 @@
   /* ---------- validação ----------
    * d = { negocioSel ('NOVO' ou id), etapa (destino), entrando (a visita muda o negócio de etapa), texto { cliente… },
    *       valores (efetivos: o que o negócio já tem + o que foi tocado agora), audios { chave: gravação }, anexos [{tipo}] }
-   * Obrigatórios por etapa: ver FORMS (item.obrig). Em Projetos, ao entrar na etapa: ao menos um KML/KMZ ou foto.
+   * Obrigatórios por etapa: ver FORMS (item.obrig). Em Projetos, ao entrar na etapa: ao menos um anexo para a engenharia (KML/KMZ, foto ou arquivo).
    * Campo de voz vale com áudio gravado OU texto (digitado agora ou já existente). */
   function validarRegistro(d) {
     const erros = [];
@@ -423,7 +517,7 @@
       if (def && def.tipo === 'valor' && v[k] !== undefined && v[k] !== null && !(typeof v[k] === 'number' && isFinite(v[k]) && v[k] >= 0)) erros.push('Valor inválido em ' + def.rotulo + '.');
     });
     const f = formDaEtapa(d.etapa);
-    if (f.anexosObrig && d.entrando !== false && !((d.anexos || []).some((a) => a.tipo === 'kml' || a.tipo === 'foto'))) erros.push('Anexe ao menos um KML/KMZ ou uma foto da área para a engenharia.');
+    if (f.anexosObrig && d.entrando !== false && !((d.anexos || []).some((a) => a.tipo === 'kml' || a.tipo === 'foto' || a.tipo === 'engenharia'))) erros.push('Anexe ao menos um arquivo para a engenharia (KML/KMZ, foto da área, PDF, planilha, DWG…).');
     return erros;
   }
 
@@ -444,6 +538,60 @@
     const h = hoje || hojeIso();
     return data < h ? 'vencida' : data === h ? 'hoje' : '';
   }
+
+  /* ---------- anotações que se acumulam e situação da próxima ação (2.2.0) ---------- */
+  const ACUMULA = ['ambiental', 'detalhes_cliente'];
+  const ACAO_CONCLUIDA = 'Concluída';
+  const ehAcaoReg = (r) => !!r && r.tipoRegistro === 'acao';
+  /** Referência da próxima ação (texto + data): a MESMA conta do Processador (eaRefAcao_). O escritório só aceita "Concluída" para a ação que ele conhece. */
+  function refAcao(texto, data) {
+    const t = semAcento(texto).replace(/\s+/g, ' ').trim();
+    let hh = 5381;
+    for (let i = 0; i < t.length; i++) hh = ((hh << 5) + hh + t.charCodeAt(i)) | 0;
+    const d = String(data == null ? '' : data).trim();
+    return (hh >>> 0).toString(36) + '|' + (/^\d{4}-\d{2}-\d{2}$/.test(d) ? d : '');
+  }
+  /**
+   * A próxima ação do negócio ou null (sem texto e sem data):
+   * { texto, data, ref, estado: 'vencida' | 'hoje' | 'proxima' | 'semdata', concluida: null | { em, por, pendente } }.
+   * Concluída = o escritório registrou "Concluída" para ESTA ação (mesma referência) ou o vendedor marcou aqui e ainda não voltou.
+   */
+  function acaoDoNegocio(n, hoje) {
+    const c = (n && n.campos) || {};
+    const bruto = c.proxima_acao == null ? '' : String(c.proxima_acao);
+    const texto = bruto.trim();
+    const data = /^\d{4}-\d{2}-\d{2}$/.test(String(c.proxima_acao_data || '')) ? c.proxima_acao_data : '';
+    if (!texto && !data) return null;
+    const ref = refAcao(bruto, c.proxima_acao_data);
+    const srv = n.acao, loc = n.acaoLocal;
+    const concluida = srv && srv.status === ACAO_CONCLUIDA && srv.ref === ref ? { em: String(srv.em || ''), por: String(srv.por || ''), pendente: false }
+      : loc && loc.ref === ref ? { em: loc.em || '', por: loc.por || '', pendente: true } : null;
+    return { texto, data, ref, estado: data ? acaoVencida(data, hoje) || 'proxima' : 'semdata', concluida };
+  }
+  const acaoAberta = (n, hoje) => { const a = acaoDoNegocio(n, hoje); return a && !a.concluida ? a : null; };
+  /** Campos de uma visita sem as anotações que se acumulam e sem a situação da ação (essas não "substituem" valor nenhum). */
+  function semAcumula(campos) {
+    const o = Object.assign({}, campos || {});
+    ACUMULA.concat(['acao_status', 'acao_ref']).forEach((k) => { delete o[k]; });
+    return o;
+  }
+  const notasDoServidor = (l) => (Array.isArray(l) ? l : []).filter((x) => x && typeof x === 'object').slice(0, 200)
+    .map((x) => ({ quando: String(x.quando || ''), por: String(x.por || ''), texto: String(x.texto || ''), pendente: false }));
+  const acaoDoServidor = (a) => (a && typeof a === 'object' && a.status === ACAO_CONCLUIDA
+    ? { status: ACAO_CONCLUIDA, em: String(a.em || ''), por: String(a.por || ''), ref: String(a.ref || '') } : null);
+  function quandoLocal(iso) {
+    const d = new Date(iso);
+    return isNaN(d.getTime()) ? '' : dois(d.getDate()) + '/' + dois(d.getMonth() + 1) + '/' + d.getFullYear() + ' ' + dois(d.getHours()) + ':' + dois(d.getMinutes());
+  }
+  /** Anotação de uma visita deste aparelho que o escritório ainda não juntou ao negócio (texto digitado ou só o áudio). */
+  function notaPendente(r, k) {
+    const t = r.campos && typeof r.campos[k] === 'string' ? r.campos[k].trim() : '';
+    const audio = !!(r.audios && r.audios[k]);
+    if (!t && !audio) return null;
+    return { quando: quandoLocal(quandoDoRegistro(r)), por: r.vendedor || '', texto: t || '(áudio gravado — o texto aparece depois da transcrição no escritório)', pendente: true, audio };
+  }
+  /** Todas as anotações do negócio, a mais recente primeiro: as deste aparelho ainda não juntadas + as do escritório. */
+  const notasDoNegocio = (n, k) => ((n && n.pendentes && n.pendentes[k]) || []).slice().reverse().concat((n && n.notas && n.notas[k]) || []);
   function parseQuando(s) {
     const t = Date.parse(String(s || '').trim().replace(' ', 'T'));
     return isNaN(t) ? 0 : t;
@@ -488,6 +636,8 @@
 
   /** Situação da visita para o vendedor: o que está no escritório manda; sem isso, o estado do envio. */
   function statusVisita(reg, sv) {
+    // "ação concluída" não volta na lista de visitas do vendedor: enviada = entregue ao escritório
+    if (!sv && ehAcaoReg(reg) && reg.status === 'enviado') return { codigo: 'acao_enviada', texto: 'Enviada ✓', tom: 'ok' };
     if (sv) {
       if (sv.status === 'Liberada') return { codigo: 'liberada', texto: 'Liberada ✓', tom: 'ok' };
       if (sv.status === 'Rejeitada') return { codigo: 'rejeitada', texto: 'Rejeitada', tom: 'erro' };
@@ -527,48 +677,66 @@
       itens[n.id] = { id: n.id, cliente: n.cliente || '', fazenda: n.fazenda || '', municipio: n.municipio || '', telefone: n.telefone || '', gps: n.gps || null,
         campos: Object.assign({}, n.campos || {}), projeto: n.projeto || null, entrega: n.entrega || null, solicitadoEm: n.solicitado_em || '',
         historico: n.historico || [], nVisitas: n.n_visitas || 0, primeira: n.primeira || '', ultima: n.ultima || '',
-        srv: true, provisorio: false, regs: [], ultimaMs: parseQuando(n.ultima) };
+        srv: true, provisorio: false, regs: [], ultimaMs: parseQuando(n.ultima),
+        notas: { ambiental: notasDoServidor(n.ambiental), detalhes_cliente: notasDoServidor(n.detalhes_cliente) }, acao: acaoDoServidor(n.acao),
+        acaoLocal: null, pendentes: { ambiental: [], detalhes_cliente: [] } };
     });
     registros.slice().sort((a, b) => Date.parse(a.criadoEm) - Date.parse(b.criadoEm)).forEach((r) => {
       const id = alias[r.negocioId] && srvPorId[alias[r.negocioId]] ? alias[r.negocioId] : r.negocioId;
       const it = itens[id] || (itens[id] = { id, cliente: '', fazenda: '', municipio: '', telefone: '', gps: null, campos: {}, projeto: null, entrega: null, solicitadoEm: '', historico: [], nVisitas: 0, primeira: '', ultima: '',
-        srv: false, provisorio: String(id).indexOf('PRV-') === 0, regs: [], ultimaMs: 0 });
+        srv: false, provisorio: String(id).indexOf('PRV-') === 0, regs: [], ultimaMs: 0,
+        notas: { ambiental: [], detalhes_cliente: [] }, acao: null, acaoLocal: null, pendentes: { ambiental: [], detalhes_cliente: [] } });
       it.regs.push(r);
       if (!it.srv) {
         const ident = r.identificacao || {};
         ['cliente', 'fazenda', 'municipio', 'telefone'].forEach((k) => { if (ident[k]) it[k] = ident[k]; });
         if (r.gps && !it.gps) it.gps = { lat: r.gps.lat, lng: r.gps.lng, prec: r.gps.acuraciaM === undefined ? null : r.gps.acuraciaM };
       }
-      it.ultimaMs = Math.max(it.ultimaMs, Date.parse(r.criadoEm) || 0);
+      if (!ehAcaoReg(r)) it.ultimaMs = Math.max(it.ultimaMs, Date.parse(r.criadoEm) || 0);
     });
     Object.keys(itens).forEach((id) => {
       const it = itens[id];
       const aplicar = it.srv ? it.regs.filter((r) => !sv[r.id]) : it.regs; // o que a planilha já refletiu não se aplica de novo
       aplicar.slice().sort((a, b) => Date.parse(quandoDoRegistro(a)) - Date.parse(quandoDoRegistro(b))).forEach((r) => {
-        aplicarCampos(it.campos, r.campos, r.origem);
+        if (ehAcaoReg(r)) return;
+        aplicarCampos(it.campos, semAcumula(r.campos), r.origem);
         const tel = r.identificacao && r.identificacao.telefone;
         if (tel) it.telefone = tel;
       });
       if (it.campos.etapa) it.campos.etapa = canonEtapa(it.campos.etapa);
-      it.naoLiberadas = it.regs.filter((r) => !sv[r.id] || sv[r.id].status !== 'Liberada');
+      // o que o escritório ainda não juntou: anotações pendentes e a ação marcada como concluída aqui
+      it.regs.forEach((r) => {
+        if (sv[r.id] && sv[r.id].status === 'Liberada') return;
+        if (ehAcaoReg(r)) {
+          const c = r.campos || {};
+          if (c.acao_status === ACAO_CONCLUIDA && typeof c.acao_ref === 'string') it.acaoLocal = { ref: c.acao_ref, em: quandoLocal(r.criadoEm), por: r.vendedor || '' };
+          return;
+        }
+        ACUMULA.forEach((k) => { const p = notaPendente(r, k); if (p) it.pendentes[k].push(p); });
+      });
+      it.naoLiberadas = it.regs.filter((r) => !ehAcaoReg(r) && (!sv[r.id] || sv[r.id].status !== 'Liberada'));
     });
     return Object.keys(itens).map((k) => itens[k]).sort((a, b) => b.ultimaMs - a.ultimaMs);
   }
 
-  /** Busca (cliente, fazenda, município, telefone) + filtros de município, etapa e "ação vencida ou de hoje". */
+  /** Busca (cliente, fazenda, município, telefone) + filtros de município, etapa, "ação vencida ou de hoje" e "Últimas ações"
+   *  (só negócios com ação aberta, na ordem vencidas → hoje → próximas → sem data). */
   function filtrarNegocios(lista, f, hoje) {
     f = f || {};
     const termos = semAcento(f.busca || '').split(/\s+/).filter(Boolean);
-    return lista.filter((n) => {
+    const vistos = lista.filter((n) => {
       if (f.municipio && semAcento(n.municipio) !== semAcento(f.municipio)) return false;
       if (f.etapa && etapaDe(n) !== canonEtapa(f.etapa)) return false;
-      if (f.vencidas && !acaoVencida((n.campos || {}).proxima_acao_data, hoje)) return false;
+      if (f.vencidas && !(acaoVencida((n.campos || {}).proxima_acao_data, hoje) && acaoAberta(n, hoje))) return false;
       if (termos.length) {
         const palha = semAcento([n.cliente, n.fazenda, n.municipio, n.telefone, String(n.telefone || '').replace(/\D/g, '')].join(' '));
         if (!termos.every((t) => palha.indexOf(t) >= 0)) return false;
       }
       return true;
     });
+    if (!f.ultimas) return vistos;
+    const dentro = new Set(vistos);
+    return ultimasAcoes(lista, hoje).map((x) => x.n).filter((n) => dentro.has(n));
   }
   const municipiosDisponiveis = (lista) => {
     const m = {};
@@ -583,13 +751,25 @@
     const extras = Object.keys(usadas).filter((v) => !ETAPA_NOMES.includes(v)).sort().map((v) => ({ v, t: v }));
     return conhecidas.concat(extras);
   };
-  /** Ações com data vencida ou de hoje: as vencidas primeiro, da mais antiga para a mais nova. Só negócios em andamento (não Fechamento/Perdidos/Arquivado). */
+  /** Ações ABERTAS com data vencida ou de hoje: as vencidas primeiro, da mais antiga para a mais nova. Só negócios em andamento (não Fechamento/Perdidos/Arquivado). */
   const ETAPAS_ABERTAS = ['Prospecção', 'Oportunidade Mapeada', 'Projetos', 'Apresentação', 'Negociação'];
   const acoesVencidas = (lista, hoje) => lista
     .filter((n) => { const e = etapaDe(n); return !e || ETAPAS_ABERTAS.includes(e) || !ETAPA_NOMES.includes(e); })
     .map((n) => ({ n, estado: acaoVencida((n.campos || {}).proxima_acao_data, hoje) }))
-    .filter((x) => x.estado)
+    .filter((x) => x.estado && acaoAberta(x.n, hoje))
     .sort((a, b) => String(a.n.campos.proxima_acao_data).localeCompare(String(b.n.campos.proxima_acao_data)));
+
+  /** "Últimas ações": a ação ABERTA de cada negócio (fora Perdidos e Arquivado; Fechamento entra) — vencidas → hoje → próximas → sem data. */
+  const ORDEM_ESTADO_ACAO = { vencida: 0, hoje: 1, proxima: 2, semdata: 3 };
+  function ultimasAcoes(lista, hoje) {
+    return lista
+      .filter((n) => { const e = etapaDe(n); return e !== 'Perdidos' && e !== 'Arquivado'; })
+      .map((n) => ({ n, acao: acaoAberta(n, hoje) }))
+      .filter((x) => x.acao)
+      .sort((a, b) => ORDEM_ESTADO_ACAO[a.acao.estado] - ORDEM_ESTADO_ACAO[b.acao.estado]
+        || String(a.acao.data).localeCompare(String(b.acao.data))
+        || (b.n.ultimaMs || 0) - (a.n.ultimaMs || 0));
+  }
 
   /* ---------- funil: contagens, listas de cada etapa e ações possíveis ---------- */
   /** { 'Prospecção': 3, …, '': negócios sem etapa ou com etapa que o app não conhece } */
@@ -836,5 +1016,7 @@
     contagemPorEtapa, negociosDaEtapa, negociosSemEtapa, subListasProjetos, origensDaEtapa, destinosDoNegocio, rotuloAcao,
     entregaPendente, chaveEntrega, baixaAutomatica,
     avisosPendentes, avisosDoNegocio, quandoAviso, textoAviso,
+    EXT_ENGENHARIA, classificarArquivo, erroConteudo, nomesNoZip,
+    ACUMULA, ACAO_CONCLUIDA, refAcao, acaoDoNegocio, acaoAberta, ultimasAcoes, notasDoNegocio, semAcumula,
   };
 });

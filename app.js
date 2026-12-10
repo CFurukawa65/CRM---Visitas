@@ -1,4 +1,6 @@
-/* app.js — CRM Copasul · app do vendedor 2.0 (PWA, funciona sem sinal)
+/* app.js — CRM Copasul · app do vendedor 2.2 (PWA, funciona sem sinal)
+ * 2.2.0 (10/dez/2026): "📎 Anexar arquivos" para a engenharia, caixas Ambiental e Detalhes do cliente (acumulam), "Últimas ações" com
+ * o botão Concluída e atualização automática do app (sw.js rede primeiro).
  * Fluxo: tela inicial = funil de 8 etapas com a carteira do vendedor → escolhe a etapa → cria um negócio (Prospecção) ou avança/atualiza/reativa
  * um negócio → formulário da etapa (voz OU digitação, GPS ou coordenada manual, KML/KMZ e fotos comprimidas, proposta) → salva → envia quando
  * houver sinal. Os arquivos que a engenharia entregou (Projetos) são baixados para o aparelho e abrem sem internet.
@@ -38,14 +40,14 @@
     tela: 'funil', etapaTela: '', fichaId: '', fichaDe: 'lista', visitaDe: 'funil', draft: null, registros: [],
     srv: { negocios: [], visitas: [], meta: null }, lista: [],
     avisos: [], vistos: {}, entregas: {}, baixando: false, baixaErro: '',
-    filtro: { busca: '', municipio: '', etapa: '', vencidas: false },
+    filtro: { busca: '', municipio: '', etapa: '', vencidas: false, ultimas: false },
     sync: { rodando: false, erro: '', aviso: '', ultimaTentativa: 0 },
     histAberto: '',
     gps: { status: 'idle', best: null, watchId: null, timer: null },
     rec: null, enviando: false, instalar: null, aguardandoLink: false,
   };
   const novoDraft = () => ({
-    negocioSel: '', destino: '', valores: {}, digitado: {}, texto: { cliente: '', fazenda: '', municipio: '', telefone: '' }, audios: {}, pdf: null, anexos: [],
+    negocioSel: '', destino: '', valores: {}, digitado: {}, abertos: {}, texto: { cliente: '', fazenda: '', municipio: '', telefone: '' }, audios: {}, pdf: null, anexos: [],
     coordManual: '', presenca: 'local', telefoneInicial: '',
   });
   const temOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
@@ -407,6 +409,31 @@
     }
     if (n) { agendarRascunho(); renderVisita(); }
   }
+  /** "📎 Anexar arquivos": PDF, Word, Excel, PowerPoint, DWG, DXF, CSV, TXT, KML/KMZ e fotos para a engenharia. Recusa o que pode comprometer a segurança. */
+  async function adicionarArquivos(files) {
+    let n = 0;
+    const recusados = [];
+    for (const f of Array.prototype.slice.call(files || [])) {
+      const c = L.classificarArquivo(f.name, f.type, f.size);
+      if (c.erro) { recusados.push(f.name + ': ' + c.erro); continue; }
+      try {
+        if (c.tipo === 'foto') {
+          const blob = await comprimirFoto(f);
+          const erro = L.erroAnexo('foto', f.name, blob.size);
+          if (erro) { recusados.push(f.name + ': ' + erro); continue; }
+          S.draft.anexos.push({ id: L.gerarId(), tipo: 'foto', nomeOriginal: f.name, mime: 'image/jpeg', blob, bytes: blob.size });
+        } else {
+          const erro = L.erroConteudo(c.ext, new Uint8Array(await f.arrayBuffer()));
+          if (erro) { recusados.push(f.name + ': ' + erro); continue; }
+          S.draft.anexos.push({ id: L.gerarId(), tipo: c.tipo, nomeOriginal: f.name, mime: c.tipo === 'kml' ? (f.type || 'application/octet-stream') : c.mime, blob: f, bytes: f.size });
+        }
+        n++;
+      } catch (e) { recusados.push(f.name + ': ' + String((e && e.message) || e)); }
+    }
+    if (recusados.length) toast('Não anexado — ' + recusados.join(' · '), 'erro');
+    else if (n) toast(n + (n === 1 ? ' arquivo anexado ✓' : ' arquivos anexados ✓'));
+    if (n) { agendarRascunho(); renderVisita(); }
+  }
   function removerAnexo(id) {
     const a = S.draft.anexos.find((x) => x.id === id);
     if (a && urlCache.has(a.blob)) { URL.revokeObjectURL(urlCache.get(a.blob)); urlCache.delete(a.blob); }
@@ -623,25 +650,33 @@
   }
 
   /* ---------- blocos de arquivos do formulário ---------- */
+  const iconeArquivo = (nome) => {
+    const e = (/\.([a-z0-9]+)$/i.exec(String(nome || '')) || ['', ''])[1].toLowerCase();
+    return e === 'pdf' ? '📕' : e === 'docx' ? '📘' : e === 'xlsx' || e === 'csv' ? '📗' : e === 'pptx' ? '📙' : e === 'dwg' || e === 'dxf' ? '📐' : '📄';
+  };
   const linhaArquivo = (a, mini) => h('div', { class: 'anexo', 'data-anexo': a.tipo },
-    mini ? h('img', { class: 'mini', src: urlDe(a.blob), alt: '' }) : h('span', { class: 'mini ico' }, a.tipo === 'kml' ? '🗺' : '📄'),
+    mini ? h('img', { class: 'mini', src: urlDe(a.blob), alt: '' }) : h('span', { class: 'mini ico' }, a.tipo === 'kml' ? '🗺' : iconeArquivo(a.nomeOriginal)),
     h('div', { class: 'anexo-txt' }, h('div', { class: 'anexo-nome' }, a.nomeOriginal), h('div', { class: 'ajuda' }, L.fmtBytes(a.bytes))),
     h('button', { class: 'btn pequeno perigo', type: 'button', 'data-acao': 'remover-anexo', onclick: () => removerAnexo(a.id) }, 'Remover'));
 
-  /** KML/KMZ do croqui e fotos da área para a engenharia (sem vídeo). */
+  /** Anexos para a engenharia: croqui KML/KMZ, fotos da área e arquivos (PDF, Word, Excel, PowerPoint, DWG, DXF, CSV, TXT). Sem vídeo. */
   function blocoAnexos() {
     const via = (aceitos) => (e) => { adicionarAnexos(e.target.files, aceitos); e.target.value = ''; };
     const kml = h('input', { type: 'file', id: 'in-kml', accept: '.kml,.kmz,application/vnd.google-earth.kml+xml,application/vnd.google-earth.kmz', multiple: true, onchange: via(['kml']) });
     const foto = h('input', { type: 'file', id: 'in-foto', accept: 'image/*', multiple: true, onchange: via(['foto']) });
     const cam = h('input', { type: 'file', id: 'in-camera', accept: 'image/*', capture: 'environment', onchange: via(['foto']) });
-    const itens = S.draft.anexos.filter((a) => a.tipo === 'kml' || a.tipo === 'foto');
+    // sem "accept": no Android o seletor esconderia DWG/DXF (tipo desconhecido); a conferência é feita aqui e de novo no recebedor
+    const arq = h('input', { type: 'file', id: 'in-arquivos', multiple: true, onchange: (e) => { adicionarArquivos(e.target.files); e.target.value = ''; } });
+    const itens = S.draft.anexos.filter((a) => a.tipo === 'kml' || a.tipo === 'foto' || a.tipo === 'engenharia');
     return h('div', { class: 'card', id: 'bloco-anexos' }, h('h2', null, 'Anexos para a engenharia'),
-      h('p', { class: 'ajuda' }, 'Croqui em KML/KMZ e fotos da área. As fotos são reduzidas aqui mesmo (até 1600 px). Vídeo não é aceito.'),
+      h('p', { class: 'ajuda' }, 'Croqui em KML/KMZ, fotos da área e arquivos que a engenharia vai abrir: PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx), DWG, DXF, CSV ou TXT — até 12 MB cada. As fotos são reduzidas aqui mesmo (até 1600 px).'),
+      h('p', { class: 'ajuda', id: 'anexos-recusa' }, 'Por segurança não são aceitos: vídeo, arquivos compactados (zip, rar, 7z), Office antigo (.doc, .xls, .ppt) ou com macro/objeto embutido, páginas da web ou SVG, programas e scripts.'),
       h('div', { class: 'arquivo-linha' },
         h('button', { class: 'btn', type: 'button', id: 'btn-kml', onclick: () => kml.click() }, '🗺 Anexar KML/KMZ'),
         h('button', { class: 'btn', type: 'button', id: 'btn-foto', onclick: () => foto.click() }, '🖼 Escolher fotos'),
         h('button', { class: 'btn', type: 'button', id: 'btn-camera', onclick: () => cam.click() }, '📷 Tirar foto'),
-        kml, foto, cam),
+        h('button', { class: 'btn', type: 'button', id: 'btn-arquivos', onclick: () => arq.click() }, '📎 Anexar arquivos'),
+        kml, foto, cam, arq),
       itens.length ? h('div', { class: 'anexos' }, itens.map((a) => linhaArquivo(a, a.tipo === 'foto'))) : h('div', { class: 'ajuda', id: 'anexos-vazio' }, 'Nenhum arquivo ainda.'));
   }
 
@@ -846,9 +881,7 @@
         n.srv && n.naoLiberadas.length ? h('span', { class: 'estado atencao' }, n.naoLiberadas.length + ' visita' + (n.naoLiberadas.length > 1 ? 's' : '') + ' não liberada' + (n.naoLiberadas.length > 1 ? 's' : '')) : null,
         L.itensEntrega(n).length && L.projetoPronto(n) ? h('span', { class: 'estado ok' }, L.itensEntrega(n).length + ' arquivo' + (L.itensEntrega(n).length > 1 ? 's' : '') + ' de Projetos') : null),
       linhasValores(n).map((t) => h('div', { class: 'neg-proj' }, t)),
-      c.proxima_acao || c.proxima_acao_data
-        ? h('div', { class: 'neg-acao' }, '➜ ' + (c.proxima_acao || 'Próxima ação') + (c.proxima_acao_data ? ' · ' + L.fmtDataBR(c.proxima_acao_data) : '') + ' ', tagData(c.proxima_acao_data))
-        : null);
+      linhaAcao(n));
   }
   const listaVazia = (txt) => h('div', { class: 'vazio pequeno' }, txt);
 
@@ -859,6 +892,7 @@
   function renderFunil() {
     const raiz = $('#view-funil');
     const venc = L.acoesVencidas(S.lista);
+    const nAbertas = L.ultimasAcoes(S.lista).length;
     const cont = L.contagemPorEtapa(S.lista), sub = L.subListasProjetos(S.lista);
     const emAndamento = S.draft && S.draft.negocioSel && S.draft.destino && draftTemConteudo();
     const nomeAndamento = emAndamento ? (S.draft.negocioSel === 'NOVO' ? 'novo negócio' : (negocioPorId(S.draft.negocioSel) ? L.rotuloNegocio(negocioPorId(S.draft.negocioSel)) : 'negócio')) + ' · ' + S.draft.destino : '';
@@ -875,8 +909,10 @@
         h('div', { class: 'reg-acoes' },
           h('button', { class: 'btn', id: 'btn-sync', type: 'button', onclick: () => { sincronizar(true); enviarPendentes(); } }, '↻ Atualizar')),
         h('div', { class: 'ajuda', id: 'sync-info' }, textoSync()),
-        S.lista.length ? h('button', { class: 'link', type: 'button', id: 'btn-ver-tudo', onclick: () => { S.filtro = { busca: '', municipio: '', etapa: '', vencidas: false }; mostrarTela('lista'); } },
-          'Ver tudo: ' + S.lista.length + ' negócio' + (S.lista.length === 1 ? '' : 's') + ' no aparelho, com o histórico') : null),
+        S.lista.length ? h('button', { class: 'link', type: 'button', id: 'btn-ver-tudo', onclick: () => { S.filtro = { busca: '', municipio: '', etapa: '', vencidas: false, ultimas: false }; mostrarTela('lista'); } },
+          'Ver tudo: ' + S.lista.length + ' negócio' + (S.lista.length === 1 ? '' : 's') + ' no aparelho, com o histórico') : null,
+        nAbertas ? h('button', { class: 'link', type: 'button', id: 'btn-ultimas-acoes', onclick: () => { S.filtro = { busca: '', municipio: '', etapa: '', vencidas: false, ultimas: true }; mostrarTela('lista'); } },
+          'Últimas ações abertas: ' + nAbertas) : null),
       cardAvisos(avisosPend(), { id: 'card-avisos', titulo: 'Avisos do escritório', comNegocio: true, limite: 5 }),
       emAndamento ? h('div', { class: 'card em-andamento', id: 'card-andamento' }, h('h2', null, 'Visita em andamento'), h('div', null, nomeAndamento),
         h('div', { class: 'reg-acoes' }, h('button', { class: 'btn primario pequeno', type: 'button', id: 'btn-continuar', onclick: () => iniciarVisita(S.draft.negocioSel, S.draft.destino) }, 'Continuar'),
@@ -885,7 +921,7 @@
         venc.slice(0, 5).map((x) => h('button', { type: 'button', class: 'linha-acao', 'data-id': x.n.id, onclick: () => abrirFicha(x.n.id, 'funil') },
           h('strong', null, L.rotuloNegocio(x.n)),
           h('span', null, (x.n.campos.proxima_acao || 'Próxima ação') + ' · ' + L.fmtDataBR(x.n.campos.proxima_acao_data) + ' ', tagData(x.n.campos.proxima_acao_data)))),
-        venc.length > 5 ? h('button', { class: 'link', type: 'button', onclick: () => { S.filtro = { busca: '', municipio: '', etapa: '', vencidas: true }; mostrarTela('lista'); } }, 'Ver todas (' + venc.length + ')') : null) : null,
+        venc.length > 5 ? h('button', { class: 'link', type: 'button', onclick: () => { S.filtro = { busca: '', municipio: '', etapa: '', vencidas: true, ultimas: false }; mostrarTela('lista'); } }, 'Ver todas (' + venc.length + ')') : null) : null,
       h('div', { class: 'funil-titulo' }, 'Funil de vendas', h('span', { class: 'ajuda' }, ' · toque na etapa')),
       h('div', { class: 'funil-grade', id: 'funil-grade' }, cartoes),
       cont[''] ? h('button', { type: 'button', class: 'etapa-card sem-etapa', 'data-etapa': '', onclick: () => abrirEtapa('') },
@@ -930,7 +966,64 @@
   }
 
   /* ---------- tela: Negócios (busca e filtros sobre a carteira inteira) ---------- */
-  const filtroAtivo = () => !!(S.filtro.busca || S.filtro.municipio || S.filtro.etapa || S.filtro.vencidas);
+  /* ---------- próxima ação: aberta ou concluída (2.2.0) ---------- */
+  /** Linha da próxima ação no cartão do negócio: aberta (com vencida/hoje) ou concluída. */
+  function linhaAcao(n) {
+    const a = L.acaoDoNegocio(n);
+    if (!a) return null;
+    const txt = (a.texto || 'Próxima ação') + (a.data ? ' · ' + L.fmtDataBR(a.data) : '');
+    if (a.concluida) return h('div', { class: 'neg-acao feita', 'data-acao-estado': 'concluida' }, '✓ ' + txt + ' · concluída');
+    return h('div', { class: 'neg-acao', 'data-acao-estado': a.estado }, '➜ ' + txt + ' ', tagData(a.data));
+  }
+  function botaoConcluir(n) {
+    if (!L.acaoAberta(n)) return null;
+    if (!n.srv) return h('div', { class: 'ajuda' }, 'O botão Concluída aparece quando o escritório liberar este negócio.');
+    return h('button', { class: 'btn pequeno concluir', type: 'button', 'data-acao': 'concluir', onclick: () => concluirAcao(n.id) }, '✓ Concluída');
+  }
+  /** Item da lista em "Últimas ações": o negócio + o botão Concluída. */
+  const itemComAcao = (n) => h('div', { class: 'neg-com-acao', 'data-id': n.id }, itemLista(n), botaoConcluir(n));
+  /** Marca a próxima ação como concluída: registro leve (tipoRegistro "acao"), sem arquivo; vai para o escritório como qualquer envio. */
+  async function concluirAcao(id) {
+    const n = negocioPorId(id);
+    const a = n && L.acaoAberta(n);
+    if (!a || !n.srv) return;
+    if (!S.vendedor) { pedirVendedor(); return; }
+    if (!confirm('Marcar como concluída a ação "' + (a.texto || 'sem texto') + '"' + (a.data ? ' (' + L.fmtDataBR(a.data) + ')' : '') + '?')) return;
+    const agora = new Date();
+    const reg = {
+      esquema: 1, id: L.gerarId(), versaoApp: L.APP_VERSAO, tipoRegistro: 'acao',
+      nomeRelatorio: 'Ação concluída - ' + L.nomeRelatorio({ vendedor: S.vendedor, cliente: n.cliente, fazenda: n.fazenda, municipio: n.municipio, data: agora }),
+      vendedor: S.vendedor, criadoEm: agora.toISOString(), negocioId: n.id, prospectNovo: false,
+      identificacao: { cliente: n.cliente, fazenda: n.fazenda, municipio: n.municipio, telefone: '', porVoz: {} },
+      gps: null, campos: { acao_status: L.ACAO_CONCLUIDA, acao_ref: a.ref }, audios: {}, pdf: null,
+      status: 'pendente', enviados: {}, tentativas: 0, ultimoErro: '', bytes: 0,
+    };
+    try {
+      await DB.salvarRegistro(reg, []);
+      S.registros.push(reg);
+      recomputar();
+      toast('Ação concluída ✓ — pendente de envio');
+      renderTudo();
+      enviarPendentes();
+    } catch (e) { toast('Não consegui salvar: ' + (e && e.message ? e.message : e), 'erro'); }
+  }
+  function cardAcaoFicha(n) {
+    const a = L.acaoDoNegocio(n);
+    if (!a) return null;
+    const cc = a.concluida;
+    return h('div', { class: 'card', id: 'ficha-acao', 'data-acao-estado': cc ? 'concluida' : a.estado }, h('h2', null, 'Próxima ação'),
+      h('div', null, a.texto || '—'),
+      a.data ? h('div', { class: 'ajuda' }, 'Para ' + L.fmtDataBR(a.data) + ' ', cc ? null : tagData(a.data)) : null,
+      cc ? h('div', { class: 'estado ok', id: 'acao-concluida' }, '✓ Concluída' + (cc.pendente ? ' — aguardando envio ao escritório' : (cc.em ? ' em ' + cc.em : '') + (cc.por ? ' por ' + cc.por : '')))
+        : h('div', { class: 'reg-acoes' }, botaoConcluir(n)));
+  }
+  function cardNotasFicha(n, key, titulo) {
+    const lista = L.notasDoNegocio(n, key);
+    if (!lista.length) return null;
+    return h('div', { class: 'card', id: 'ficha-' + key }, h('h2', null, titulo + ' (' + lista.length + ')'), lista.map(linhaNota));
+  }
+
+  const filtroAtivo = () => !!(S.filtro.busca || S.filtro.municipio || S.filtro.etapa || S.filtro.vencidas || S.filtro.ultimas);
   function renderItensLista() {
     const caixa = document.getElementById('lista-itens');
     if (!caixa) return;
@@ -941,7 +1034,7 @@
     if (cont) cont.textContent = filtroAtivo() ? vistos.length + ' de ' + S.lista.length + ' negócios' : S.lista.length + ' negócio' + (S.lista.length === 1 ? '' : 's');
     if (!S.lista.length) caixa.replaceChildren(h('div', { class: 'vazio' }, 'Nenhum negócio ainda. O escritório envia os negócios da sua carteira; ou crie um em Funil → Prospecção.'));
     else if (!vistos.length) caixa.replaceChildren(h('div', { class: 'vazio' }, 'Nenhum negócio com esses filtros.'));
-    else pintarPaginado(caixa, vistos, (n) => itemLista(n));
+    else pintarPaginado(caixa, vistos, (n) => (S.filtro.ultimas ? itemComAcao(n) : itemLista(n)));
   }
   function renderLista() {
     const raiz = $('#view-lista');
@@ -954,12 +1047,14 @@
     const selEt = h('select', { id: 'f-etapa', 'aria-label': 'Filtrar por etapa', onchange: (e) => { S.filtro.etapa = e.target.value; renderLista(); } },
       h('option', { value: '' }, 'Todas as etapas'), etapas.map((x) => h('option', { value: x.v }, x.t)));
     selEt.value = S.filtro.etapa;
+    const chkU = h('input', { type: 'checkbox', id: 'f-ultimas', checked: S.filtro.ultimas ? true : null, onchange: (e) => { S.filtro.ultimas = e.target.checked; renderLista(); } });
     const chkV = h('input', { type: 'checkbox', id: 'f-vencidas', checked: S.filtro.vencidas ? true : null, onchange: (e) => { S.filtro.vencidas = e.target.checked; renderLista(); } });
     montar(raiz,
       h('div', { class: 'card filtros' }, busca,
         h('div', { class: 'filtros-linha' }, selMun, selEt),
         h('label', { class: 'check pequeno' }, chkV, h('span', null, 'Só ações vencidas ou de hoje')),
-        h('button', { class: 'link', type: 'button', id: 'btn-limpar-filtros', hidden: !filtroAtivo(), onclick: () => { S.filtro = { busca: '', municipio: '', etapa: '', vencidas: false }; renderLista(); } }, 'Limpar filtros')),
+        h('label', { class: 'check pequeno' }, chkU, h('span', null, 'Últimas ações (abertas: vencidas, hoje, próximas, sem data)')),
+        h('button', { class: 'link', type: 'button', id: 'btn-limpar-filtros', hidden: !filtroAtivo(), onclick: () => { S.filtro = { busca: '', municipio: '', etapa: '', vencidas: false, ultimas: false }; renderLista(); } }, 'Limpar filtros')),
       h('div', { class: 'ajuda', id: 'lista-contagem' }),
       h('div', { id: 'lista-itens', class: 'lista-itens' }));
     renderItensLista();
@@ -1012,7 +1107,7 @@
     const nVis = n.srv ? n.nVisitas : n.regs.length;
     const situacao = ORDEM_FICHA.map((k) => { const d = L.campoPorChave(k); return linhaFicha(d.rotulo, L.textoCampo(d, k === 'etapa' ? L.etapaDe(n) : c[k], area)); }).filter(Boolean);
     const conversa = CONVERSA_FICHA.map((k) => { const d = L.campoPorChave(k); return linhaFicha(d.rotulo, L.textoCampo(d, c[k])); }).filter(Boolean);
-    const aviso = n.srv && n.regs.some((r) => !srvVisitasPorId()[r.id]) ? 'Há visita sua ainda não refletida pelo escritório; os campos já mostram o que você registrou.' : '';
+    const aviso = n.srv && n.regs.some((r) => r.tipoRegistro !== 'acao' && !srvVisitasPorId()[r.id]) ? 'Há visita sua ainda não refletida pelo escritório; os campos já mostram o que você registrou.' : '';
     const acoes = acoesDoNegocio(n);
     const temEntrega = L.itensEntrega(n).length > 0 || L.etapaDe(n) === 'Apresentação';
 
@@ -1030,10 +1125,11 @@
       cardAvisos(L.avisosDoNegocio(avisosPend(), n), { id: 'ficha-avisos', titulo: 'Alterações do escritório neste negócio', comNegocio: false }),
       temEntrega ? cardEntrega(n, 'Arquivos recebidos de Projetos') : null,
       cardProjeto(n.projeto),
-      c.proxima_acao || c.proxima_acao_data ? h('div', { class: 'card', id: 'ficha-acao' }, h('h2', null, 'Próxima ação'),
-        h('div', null, c.proxima_acao || '—'), c.proxima_acao_data ? h('div', { class: 'ajuda' }, 'Para ' + L.fmtDataBR(c.proxima_acao_data) + ' ', tagData(c.proxima_acao_data)) : null) : null,
+      cardAcaoFicha(n),
       situacao.length ? h('div', { class: 'card', id: 'ficha-situacao' }, h('h2', null, 'Situação'), situacao) : null,
       conversa.length ? h('div', { class: 'card', id: 'ficha-conversa' }, h('h2', null, 'Última conversa'), conversa) : null,
+      cardNotasFicha(n, 'ambiental', 'Informação para o Ambiental'),
+      cardNotasFicha(n, 'detalhes_cliente', 'Detalhes do cliente'),
       n.naoLiberadas.length ? h('div', { class: 'card', id: 'ficha-nao-liberadas' }, h('h2', null, 'Suas visitas ainda não liberadas'),
         n.naoLiberadas.map((r) => { const st = L.statusVisita(r, srvVisitasPorId()[r.id]); return h('div', { class: 'lin' }, h('span', { class: 'k' }, new Date(r.criadoEm).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' })), h('span', { class: 'v' }, h('span', { class: 'estado ' + st.tom }, st.texto))); })) : null,
       n.historico.length ? h('div', { class: 'card', id: 'ficha-historico' }, h('h2', null, 'Histórico no escritório'),
@@ -1110,6 +1206,29 @@
     return h('div', { class: 'card', id: 'card-ident' }, h('p', { class: 'ajuda' }, 'Cliente, fazenda e município só o escritório altera. O telefone você pode corrigir.'), renderCampo(L.campoPorChave('telefone'), {}));
   }
 
+  /* ---------- caixas recolhidas no fim do formulário: anotações que se acumulam no negócio (2.2.0) ---------- */
+  const NOTAS_ACUMULA = {
+    ambiental: 'Vai para a equipe do Ambiental. Fica guardado no negócio, com data e autor, até o CRM – Ambiental entrar em operação. Cada anotação se soma às anteriores (nada é apagado). Gravação de até 6 minutos.',
+    detalhes_cliente: 'Só você, o administrador e o escritório veem (não vai para Projetos nem para o Ambiental). Cada anotação se soma às anteriores, com data e autor. Gravação de até 4 minutos.',
+  };
+  const linhaNota = (x) => h('div', { class: 'acum-item' + (x.pendente ? ' pendente' : '') },
+    h('div', { class: 'acum-cab' }, (x.quando || '') + (x.por ? ' · ' + x.por : '') + (x.pendente ? ' · aguardando o escritório' : '')),
+    h('div', { class: 'acum-txt' }, x.texto));
+  /** Caixa recolhida: nunca vem preenchida; o que for gravado ou digitado vira uma NOVA anotação. As anteriores aparecem embaixo. */
+  function cardAcumula(def, n) {
+    const key = def.key;
+    const abertos = S.draft.abertos || (S.draft.abertos = {});
+    const temNovo = temOwn(S.draft.valores, key) || !!S.draft.audios[key] || !!(S.rec && S.rec.key === key);
+    const anteriores = n ? L.notasDoNegocio(n, key) : [];
+    const det = h('details', { class: 'card acumula', id: 'acum-' + key, 'data-acumula': key, open: abertos[key] || temNovo ? true : null },
+      h('summary', null, '＋ ' + def.rotulo + (anteriores.length ? ' (' + anteriores.length + ')' : '')),
+      h('p', { class: 'ajuda nota-acum' }, NOTAS_ACUMULA[key] || ''),
+      campoVoz(Object.assign({}, def, { rotulo: 'Nova anotação' }), {}),
+      anteriores.length ? h('div', { class: 'acum-ant' }, h('div', { class: 'acum-tit' }, 'Anotações anteriores (a mais recente primeiro)'), anteriores.map(linhaNota)) : null);
+    det.addEventListener('toggle', () => { if (!!abertos[key] !== det.open) { abertos[key] = det.open; agendarRascunho(); } });
+    return det;
+  }
+
   function renderVisita() {
     const raiz = $('#view-visita');
     if (!S.draft.negocioSel || !S.draft.destino) { raiz.replaceChildren(h('div', { class: 'vazio' }, 'Escolha uma etapa no Funil.')); return; }
@@ -1118,6 +1237,7 @@
     const n = novo ? null : negocioPorId(S.draft.negocioSel);
     if (!novo && !n) { raiz.replaceChildren(cardTopoVisita(), h('div', { class: 'vazio' }, 'Negócio não encontrado neste aparelho.')); return; }
     const ef = valoresEfetivos(), atual = atualParaTela();
+    const itensForm = L.camposDoForm(dest, ef);
     const entrando = novo || L.etapaDe(n) !== dest;
     const anexos = f.anexos ? blocoAnexos() : null;
     if (anexos && f.anexosObrig && entrando) anexos.querySelector('h2').append(' ', h('span', { class: 'obrig' }, 'obrigatório'));
@@ -1126,10 +1246,11 @@
       cardTituloVisita(n, novo, dest),
       f.gps ? cardLocal() : null,
       cardIdent(n, novo),
-      h('div', { class: 'card', id: 'card-campos' }, h('h2', null, dest), L.camposDoForm(dest, ef).map((c) => renderCampo(c.def, atual))),
+      h('div', { class: 'card', id: 'card-campos' }, h('h2', null, dest), itensForm.filter((c) => !c.item.recolhido).map((c) => renderCampo(c.def, atual))),
       f.entregaveis && n ? cardEntrega(n, 'Arquivos recebidos de Projetos') : null,
       anexos,
-      f.proposta ? blocoProposta(f.proposta === true) : null);
+      f.proposta ? blocoProposta(f.proposta === true) : null,
+      ...itensForm.filter((c) => c.item.recolhido).map((c) => cardAcumula(c.def, n)));
     renderGps();
   }
 
@@ -1248,7 +1369,7 @@
       return j;
     } finally { clearTimeout(t); }
   }
-  const metaParaEnvio = (r) => ({ esquema: r.esquema, id: r.id, versaoApp: r.versaoApp, nomeRelatorio: r.nomeRelatorio, vendedor: r.vendedor, criadoEm: r.criadoEm,
+  const metaParaEnvio = (r) => ({ esquema: r.esquema, id: r.id, tipoRegistro: r.tipoRegistro, versaoApp: r.versaoApp, nomeRelatorio: r.nomeRelatorio, vendedor: r.vendedor, criadoEm: r.criadoEm,
     negocioId: r.negocioId, prospectNovo: r.prospectNovo, identificacao: r.identificacao, gps: r.gps, presenca: r.presenca, campos: r.campos, audios: r.audios, pdf: r.pdf, anexos: r.anexos, fluxo: r.fluxo,
     origem: r.origem, lancadoPor: r.lancadoPor, dataVisita: r.dataVisita, dataVisitaSemHora: r.dataVisitaSemHora });
 
@@ -1530,6 +1651,7 @@
     const meta = !r ? quando + ' · ' + (sv.origem === 'Escritório' ? 'lançada pelo escritório' : 'registrada antes, recuperada do escritório')
       : r.origem === 'escritorio'
         ? 'Lançamento do escritório · visita de ' + new Date(r.dataVisita).toLocaleDateString('pt-BR') + (r.dataVisitaSemHora ? '' : ' ' + new Date(r.dataVisita).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })) + ' · ' + L.fmtBytes(r.bytes || 0)
+        : r.tipoRegistro === 'acao' ? quando + ' · próxima ação marcada como concluída'
         : quando + etapaTxt + ' · ' + L.fmtBytes(r.bytes || 0) + (r.gps ? (r.gps.manual ? ' · ponto digitado' : ' · GPS ±' + r.gps.acuraciaM + ' m') : r.presenca === 'distancia' ? ' · à distância' : '') + (r.limpo ? ' · arquivos já no escritório' : '');
     return h('div', { class: 'card reg', 'data-id': id },
       h('div', { class: 'reg-nome' }, r ? r.nomeRelatorio : tituloVisitaSrv(sv)),
@@ -1662,6 +1784,31 @@
   function renderTela() {
     ({ funil: renderFunil, etapa: renderEtapa, lista: renderLista, ficha: renderFicha, visita: renderVisita, historico: renderHistorico, config: renderConfig }[S.tela] || renderFunil)();
   }
+  /* ---------- atualização do app (2.2.0): o sw.js busca sempre na rede; a versão nova entra sozinha, sem atrapalhar o que está sendo feito ---------- */
+  let swRecarregar = false;
+  const ocupado = () => !!S.rec || S.tela === 'visita' || !!S.enviando;
+  function recarregarSeLivre() {
+    if (!swRecarregar || ocupado()) return;
+    swRecarregar = false;
+    location.reload();
+  }
+  function registrarSW() {
+    if (!('serviceWorker' in navigator)) return;
+    const tinhaControle = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!tinhaControle) return; // primeira instalação: a tela já é a versão nova
+      swRecarregar = true;
+      if (ocupado()) toast('Versão nova do app baixada — ela entra quando você sair do formulário.');
+      recarregarSeLivre();
+    });
+    navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then((reg) => {
+      const conferir = () => { if (navigator.onLine) reg.update().catch(() => {}); };
+      conferir();
+      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') conferir(); });
+      setInterval(conferir, 30 * 60000);
+    }).catch(() => {});
+  }
+
   function mostrarTela(t) {
     S.tela = t;
     TELAS.forEach((x) => { $('#view-' + x).hidden = x !== t; });
@@ -1671,6 +1818,7 @@
     atualizarTopo();
     renderTela();
     window.scrollTo(0, 0);
+    recarregarSeLivre();
   }
   // não refaz a tela da visita no meio de uma gravação ou digitação: ela só muda por ações do próprio vendedor
   function renderTudo() {
@@ -1734,7 +1882,7 @@
     });
     setInterval(() => { if (navigator.onLine) { enviarPendentes(); sincronizarSePassou(); } }, 90000);
 
-    if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+    registrarSW();
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 
     await limparArquivosLiberados();
