@@ -48,7 +48,7 @@
   };
   const novoDraft = () => ({
     negocioSel: '', destino: '', valores: {}, digitado: {}, abertos: {}, texto: { cliente: '', fazenda: '', municipio: '', telefone: '' }, audios: {}, pdf: null, anexos: [],
-    coordManual: '', presenca: 'local', telefoneInicial: '',
+    coordManual: '', presenca: 'local', telefoneInicial: '', ambPontos: [],
   });
   const temOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
@@ -384,7 +384,7 @@
   }
   const draftTemConteudo = () => {
     const d = S.draft;
-    return !!(Object.keys(d.valores).length || Object.keys(d.audios).length || d.pdf || d.anexos.length || d.coordManual || d.texto.cliente || d.texto.fazenda || d.texto.municipio || (d.texto.telefone || '') !== (d.telefoneInicial || ''));
+    return !!(Object.keys(d.valores).length || Object.keys(d.audios).length || d.pdf || d.anexos.length || (d.ambPontos || []).length || d.coordManual || d.texto.cliente || d.texto.fazenda || d.texto.municipio || (d.texto.telefone || '') !== (d.telefoneInicial || ''));
   };
 
   /* ---------- fotos e arquivos de campo (sem vídeo) ---------- */
@@ -747,13 +747,17 @@
   async function baixarPendentes(so, manual) {
     if (S.baixando) return;
     if (!navigator.onLine) { if (manual) toast('Sem sinal. Os arquivos baixam quando houver internet.', 'erro'); return; }
-    const alvos = (so ? [so] : S.lista.filter((n) => n.srv && L.baixaAutomatica(n))).map((n) => ({ n, itens: L.entregaPendente(n, S.entregas) })).filter((x) => x.itens.length);
+    const alvos = (so ? [so] : S.lista.filter((n) => n.srv)).map((n) => ({ n, itens: so || L.baixaAutomatica(n) ? L.entregaPendente(n, S.entregas) : [], amb: L.ambPendente(n, S.entregas) }))
+      .filter((x) => x.itens.length || x.amb.length);
     if (!alvos.length) { if (manual) toast('Tudo já está no aparelho ✓'); return; }
     S.baixando = true; S.baixaErro = '';
     refrescarEntregas();
     let ok = 0;
     try {
-      for (const a of alvos) for (const it of a.itens) { await baixarEntrega(a.n, it); ok++; refrescarEntregas(); }
+      for (const a of alvos) {
+        for (const it of a.itens) { await baixarEntrega(a.n, it); ok++; refrescarEntregas(); }
+        for (const it of a.amb) { await baixarArquivoAmb(a.n, it); ok++; refrescarEntregas(); }
+      }
     } catch (e) {
       S.baixaErro = String((e && e.message) || e);
       if (manual) toast('Não baixou: ' + S.baixaErro, 'erro');
@@ -768,6 +772,8 @@
     if (!S.srv.negocios.length) return; // carteira vazia/ausente: não apaga nada por precaução
     const validos = {};
     S.srv.negocios.forEach((n) => { ((n.entrega && n.entrega.itens) || []).forEach((i) => { if (i && i.id) validos[L.chaveEntrega(n.id, i.slot)] = i.id; }); });
+    // 2.4.0: arquivos do Ambiental ficam enquanto o Ambiental não retirar
+    S.srv.negocios.forEach((n) => { ((n.amb && n.amb.arquivos) || []).forEach((a) => { if (a && a.id) validos[L.chaveAmb(n.id, a.id)] = a.id; }); });
     for (const ch of Object.keys(S.entregas)) {
       if (validos[ch] === S.entregas[ch].id) continue;
       try { await DB.apagar('entregaveis', ch); delete S.entregas[ch]; } catch (e) { /* tenta na próxima */ }
@@ -792,6 +798,177 @@
       else abrirEntrega(chave);
     } catch (err) { if (err && err.name !== 'AbortError') toast('Não consegui compartilhar: ' + err.message, 'erro'); }
   }
+  /* ---------- 2.4.0: Encaminhar / Imprimir (Projetos e Ambiental), arquivos do Ambiental no aparelho ---------- */
+  /** Registro leve "uso" (quem encaminhou/imprimiu o quê) — vai ao escritório como uma ação concluída; não repete em 10 minutos. */
+  async function registrarUso(n, acao, origem, nome) {
+    if (!n || !n.srv || !S.vendedor || L.usoRepetido(S.registros, n.id, acao, nome, Date.now())) return;
+    const reg = L.registroUso({ id: L.gerarId(), acao, origem, arquivo: nome, vendedor: S.vendedor, criadoEm: new Date().toISOString(), negocioId: n.id,
+      nomeNegocio: L.rotuloNegocio(n), cliente: n.cliente, fazenda: n.fazenda, municipio: n.municipio });
+    try { await DB.salvarRegistro(reg, []); S.registros.push(reg); recomputar(); atualizarTopo(); enviarPendentes(); } catch (e) { /* o uso é só registro: não atrapalha o vendedor */ }
+  }
+  function baixarParaComputador(e) {
+    const url = URL.createObjectURL(new Blob([e.blob], { type: 'application/octet-stream' }));
+    const a = h('a', { href: url, download: e.nome }); document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 120000);
+  }
+  /** Encaminhar: no celular abre o "compartilhar" (WhatsApp, e-mail…); no computador sem esse recurso, baixa o arquivo para anexar. */
+  async function encaminharArquivo(chave, n, origem) {
+    const e = S.entregas[chave];
+    if (!e) { toast('Arquivo ainda não está no aparelho.', 'erro'); return; }
+    const arquivo = new File([e.blob], e.nome, { type: L.executaNoNavegador(e.mime) ? 'application/octet-stream' : e.mime });
+    try {
+      if (navigator.canShare && navigator.canShare({ files: [arquivo] })) await navigator.share({ files: [arquivo], title: e.nome });
+      else { baixarParaComputador(e); toast('Arquivo baixado: anexe no e-mail ou na conversa.'); }
+      registrarUso(n, 'encaminhar', origem, e.nome);
+    } catch (err) { if (err && err.name !== 'AbortError') toast('Não consegui encaminhar: ' + err.message, 'erro'); }
+  }
+  /** Imprimir (só PDF e foto): no computador abre a janela de impressão; no celular abre o arquivo para imprimir pelo visualizador. */
+  function imprimirArquivo(chave, n, origem) {
+    const e = S.entregas[chave];
+    if (!e) { toast('Arquivo ainda não está no aparelho.', 'erro'); return; }
+    if (!L.podeImprimir(e.mime)) { toast('Só PDF e foto podem ser impressos por aqui. Use Encaminhar.', 'erro'); return; }
+    const url = URL.createObjectURL(e.blob);
+    const celular = L.ehCelular(navigator.userAgent, navigator.maxTouchPoints > 1 && !matchMedia('(pointer: fine)').matches);
+    if (celular) {
+      window.open(url, '_blank');
+      setTimeout(() => URL.revokeObjectURL(url), 120000);
+    } else {
+      const fr = document.createElement('iframe');
+      fr.className = 'quadro-impressao';
+      fr.title = 'Impressão';
+      const fim = () => setTimeout(() => { fr.remove(); URL.revokeObjectURL(url); }, 120000);
+      const imprimir = () => { try { fr.contentWindow.focus(); fr.contentWindow.print(); } catch (x) { window.open(url, '_blank'); } fim(); };
+      if (/^image\//.test(e.mime)) {
+        document.body.append(fr);
+        const d = fr.contentDocument;
+        const img = d.createElement('img');
+        img.style.maxWidth = '100%';
+        img.onload = imprimir;
+        img.src = url;
+        d.body.append(img);
+      } else {
+        fr.addEventListener('load', imprimir, { once: true });
+        fr.src = url;
+        document.body.append(fr);
+      }
+    }
+    registrarUso(n, 'imprimir', origem, e.nome);
+  }
+  /** Botões de um arquivo já no aparelho: Abrir, Encaminhar, Imprimir. */
+  const botoesArquivo = (chave, n, origem) => {
+    const e = S.entregas[chave];
+    return [
+      h('button', { class: 'btn pequeno primario', type: 'button', 'data-acao': 'abrir-entrega', onclick: () => abrirEntrega(chave) }, 'Abrir'),
+      h('button', { class: 'btn pequeno', type: 'button', 'data-acao': 'encaminhar', onclick: () => encaminharArquivo(chave, n, origem) }, 'Encaminhar'),
+      e && L.podeImprimir(e.mime) ? h('button', { class: 'btn pequeno', type: 'button', 'data-acao': 'imprimir', onclick: () => imprimirArquivo(chave, n, origem) }, 'Imprimir') : null,
+    ];
+  };
+  async function baixarArquivoAmb(n, a) {
+    const j = await postar({ acao: 'entregavel', id: a.id });
+    const blob = b64ParaBlob(j.b64, j.mime || a.mime);
+    const meta = { chave: L.chaveAmb(n.id, a.id), negocioId: n.id, slot: 'amb_' + a.id, nome: a.nome || j.nome || 'arquivo', id: a.id, mime: blob.type, bytes: blob.size, baixadoEm: new Date().toISOString(), blob };
+    await DB.put('entregaveis', meta);
+    S.entregas[meta.chave] = meta;
+  }
+  /** "Último envio à engenharia: data · nomes" (o que o escritório recebeu; recusado = não passou na conferência de segurança). */
+  function linhaEnvio(x, titulo, id) {
+    if (!x) return null;
+    return h('div', { class: 'envio-linha', id },
+      h('div', { class: 'acum-tit' }, titulo + (x.pendente ? ' — aguardando o escritório liberar' : '')),
+      h('div', null, L.textoEnvio(x) + (x.por ? ' · ' + x.por : '')),
+      x.itens.some((i) => i.recusado) ? h('div', { class: 'ajuda msg-erro' }, 'O que está como recusado não chegou: mande em outro formato (ex.: PDF) ou salve sem macros.') : null);
+  }
+  function cardEnvioEng(n) {
+    const x = n.envios && n.envios.eng;
+    return x ? h('div', { class: 'card', id: 'ficha-envio-eng' }, h('h2', null, 'Enviado à engenharia'), linhaEnvio(x, 'Último envio', 'envio-eng')) : null;
+  }
+
+  /* ---------- 2.4.0: caixa "Informação para o Ambiental" — arquivos, foto e pontos de GPS ---------- */
+  async function adicionarAmbiental(files) {
+    let n = 0;
+    const recusados = [];
+    for (const f of Array.prototype.slice.call(files || [])) {
+      const c = L.classificarAmbiental(f.name, f.type, f.size);
+      if (c.erro) { recusados.push(f.name + ': ' + c.erro); continue; }
+      try {
+        if (c.foto) {
+          const blob = await comprimirFoto(f);
+          const erro = L.erroAnexo('foto', f.name, blob.size);
+          if (erro) { recusados.push(f.name + ': ' + erro); continue; }
+          S.draft.anexos.push({ id: L.gerarId(), tipo: 'ambiental', foto: true, nomeOriginal: f.name, mime: 'image/jpeg', blob, bytes: blob.size });
+        } else {
+          if (c.ext !== 'kml' && c.ext !== 'kmz') {
+            const erro = L.erroConteudo(c.ext, new Uint8Array(await f.arrayBuffer()));
+            if (erro) { recusados.push(f.name + ': ' + erro); continue; }
+          }
+          S.draft.anexos.push({ id: L.gerarId(), tipo: 'ambiental', nomeOriginal: f.name, mime: c.ext === 'kml' || c.ext === 'kmz' ? (f.type || 'application/octet-stream') : c.mime, blob: f, bytes: f.size });
+        }
+        n++;
+      } catch (e) { recusados.push(f.name + ': ' + String((e && e.message) || e)); }
+    }
+    if (recusados.length) toast('Não anexado — ' + recusados.join(' · '), 'erro');
+    else if (n) toast(n + (n === 1 ? ' arquivo para o Ambiental ✓' : ' arquivos para o Ambiental ✓'));
+    if (n) { (S.draft.abertos || (S.draft.abertos = {})).ambiental = true; agendarRascunho(); renderVisita(); }
+  }
+  /** Um ponto por toque, sem precisar de internet (só o GPS do aparelho). */
+  function coletarPontoAmb() {
+    const pts = S.draft.ambPontos || (S.draft.ambPontos = []);
+    if (pts.length >= L.MAX_PONTOS_AMB) { toast('No máximo ' + L.MAX_PONTOS_AMB + ' pontos por anotação.', 'erro'); return; }
+    if (!navigator.geolocation) { toast('Este aparelho não tem GPS disponível no navegador.', 'erro'); return; }
+    const rotulo = window.prompt('Nome do ponto (ex.: captação, barramento, sede, divisa):', 'Ponto ' + (pts.length + 1));
+    if (rotulo === null) return;
+    toast('Pegando o ponto… fique parado alguns segundos.');
+    navigator.geolocation.getCurrentPosition((p) => {
+      const pt = L.pontoAmb(p.coords.latitude, p.coords.longitude, p.coords.accuracy, rotulo || 'Ponto ' + (pts.length + 1), new Date().toISOString());
+      if (!pt) { toast('O GPS não devolveu um ponto válido. Tente de novo.', 'erro'); return; }
+      pts.push(pt);
+      (S.draft.abertos || (S.draft.abertos = {})).ambiental = true;
+      agendarRascunho(); renderVisita();
+      toast('Ponto "' + pt.rotulo + '" guardado ✓' + (pt.prec !== null ? ' (±' + pt.prec + ' m)' : ''));
+    }, (err) => {
+      toast(err && err.code === 1 ? 'O GPS está bloqueado para este app. Libere a localização nas permissões do navegador.' : 'Não consegui o ponto. Vá para céu aberto e tente de novo.', 'erro');
+    }, { enableHighAccuracy: true, timeout: 45000, maximumAge: 0 });
+  }
+  function removerPontoAmb(i) {
+    (S.draft.ambPontos || []).splice(i, 1);
+    agendarRascunho(); renderVisita();
+  }
+  function blocoAmbiental() {
+    const arq = h('input', { type: 'file', id: 'in-amb-arquivos', multiple: true, onchange: (e) => { adicionarAmbiental(e.target.files); e.target.value = ''; } });
+    const cam = h('input', { type: 'file', id: 'in-amb-camera', accept: 'image/*', capture: 'environment', onchange: (e) => { adicionarAmbiental(e.target.files); e.target.value = ''; } });
+    const itens = S.draft.anexos.filter((a) => a.tipo === 'ambiental');
+    const pts = S.draft.ambPontos || [];
+    return h('div', { class: 'amb-anexos', id: 'amb-anexos' },
+      h('div', { class: 'arquivo-linha' },
+        h('button', { class: 'btn', type: 'button', id: 'btn-amb-arquivos', onclick: () => arq.click() }, '📎 Anexar arquivos'),
+        h('button', { class: 'btn', type: 'button', id: 'btn-amb-camera', onclick: () => cam.click() }, '📷 Tirar foto'),
+        h('button', { class: 'btn', type: 'button', id: 'btn-amb-ponto', onclick: coletarPontoAmb }, '📍 Coletar ponto GPS'),
+        arq, cam),
+      h('p', { class: 'ajuda' }, 'KML/KMZ, PDF, foto ou print de tela, Word (.docx), Excel (.xlsx), DWG — até 12 MB cada, com as mesmas regras de segurança dos anexos da engenharia. Pontos: até ' + L.MAX_PONTOS_AMB + ', funcionam sem internet.'),
+      itens.length ? h('div', { class: 'anexos' }, itens.map((a) => linhaArquivo(a, !!a.foto))) : null,
+      pts.length ? h('div', { class: 'amb-pontos', id: 'amb-pontos' }, pts.map((p, i) => h('div', { class: 'anexo', 'data-ponto': i },
+        h('span', { class: 'mini ico' }, '📍'),
+        h('div', { class: 'anexo-txt' }, h('div', { class: 'anexo-nome' }, p.rotulo),
+          h('div', { class: 'ajuda' }, p.lat.toFixed(6) + ', ' + p.lng.toFixed(6) + ' · ' + L.gms(p.lat, 'N', 'S') + ' ' + L.gms(p.lng, 'E', 'W') + (p.prec !== null ? ' · ±' + p.prec + ' m' : ''))),
+        h('button', { class: 'btn pequeno perigo', type: 'button', onclick: () => removerPontoAmb(i) }, 'Remover')))) : null);
+  }
+  /** Ficha: arquivos que o Ambiental mandou (no aparelho; abrir, encaminhar, imprimir). */
+  function listaArquivosAmb(n, novos) {
+    const arqs = (n.amb && n.amb.arquivos) || [];
+    if (!arqs.length) return null;
+    const pend = L.ambPendente(n, S.entregas);
+    return h('div', { class: 'amb-arqs', id: 'amb-arquivos' }, h('div', { class: 'acum-tit' }, 'Arquivos do Ambiental (' + arqs.length + ')'),
+      arqs.map((a) => {
+        const ch = L.chaveAmb(n.id, a.id), g = S.entregas[ch], ok = !!g && g.id === a.id;
+        return h('div', { class: 'entrega-linha', 'data-amb-arquivo': a.id },
+          h('div', { class: 'entrega-nome' }, a.nome, novos[a.id] ? h('span', { class: 'estado amb' }, ' novo') : null),
+          h('div', { class: 'ajuda' }, [a.quando, a.de ? 'por ' + a.de : '', a.bytes ? L.fmtBytes(a.bytes) : ''].filter(Boolean).join(' · ')),
+          h('div', { class: 'reg-acoes' }, ok ? h('span', { class: 'estado ok' }, 'no aparelho ✓') : h('span', { class: 'estado atencao' }, S.baixando ? 'baixando…' : 'ainda não baixado'),
+            ok ? botoesArquivo(ch, n, 'ambiental') : null));
+      }),
+      pend.length ? h('div', { class: 'reg-acoes' }, h('button', { class: 'btn primario', type: 'button', id: 'btn-baixar-amb', disabled: S.baixando ? true : null, onclick: () => baixarPendentes(n, true) }, S.baixando ? 'Baixando…' : 'Baixar ' + (pend.length > 1 ? 'tudo (' + pend.length + ')' : 'arquivo'))) : null);
+  }
+
   function cardEntrega(n, titulo) {
     const itens = L.itensEntrega(n);
     if (!itens.length) return h('div', { class: 'card', id: 'card-entrega' }, h('h2', null, titulo), h('p', { class: 'ajuda' }, 'A engenharia ainda não entregou arquivos para este negócio.'));
@@ -803,12 +980,11 @@
         h('div', { class: 'ajuda' }, (i.nome || '') + (i.bytes ? ' · ' + L.fmtBytes(i.bytes) : '')),
         h('div', { class: 'reg-acoes' },
           ok ? h('span', { class: 'estado ok' }, 'no aparelho ✓') : h('span', { class: 'estado atencao' }, S.baixando ? 'baixando…' : 'ainda não baixado'),
-          ok ? h('button', { class: 'btn pequeno primario', type: 'button', 'data-acao': 'abrir-entrega', onclick: () => abrirEntrega(ch) }, 'Abrir') : null,
-          ok && navigator.canShare ? h('button', { class: 'btn pequeno', type: 'button', onclick: () => compartilharEntrega(ch) }, 'Compartilhar') : null));
+          ok ? botoesArquivo(ch, n, 'projetos') : null));
     });
     const quando = n.entrega && n.entrega.quando ? ' · entregue em ' + L.fmtQuando(n.entrega.quando) : '';
     return h('div', { class: 'card', id: 'card-entrega' }, h('h2', null, titulo),
-      h('div', { class: 'ajuda' }, 'Entrega v' + (n.entrega.versao || 1) + quando + '. Depois de baixados, os arquivos abrem sem internet.'),
+      h('div', { class: 'ajuda' }, 'Entrega v' + (n.entrega.versao || 1) + quando + '. Depois de baixados, os arquivos abrem sem internet. Encaminhar e Imprimir ficam registrados no histórico do negócio.'),
       linhas,
       pend.length ? h('div', { class: 'reg-acoes' }, h('button', { class: 'btn primario', type: 'button', id: 'btn-baixar-entrega', disabled: S.baixando ? true : null, onclick: () => baixarPendentes(n, true) }, S.baixando ? 'Baixando…' : 'Baixar ' + (pend.length > 1 ? 'tudo (' + pend.length + ')' : 'arquivo'))) : null,
       S.baixaErro ? h('div', { class: 'ajuda msg-erro' }, 'Último erro: ' + S.baixaErro) : null);
@@ -891,7 +1067,8 @@
         e && !o.semEtapa ? h('span', { class: 'estado' }, L.rotuloEtapa(e)) : null,
         sub ? h('span', { class: 'estado ' + (sub === L.SUB_PRONTO ? 'ok' : 'atencao'), 'data-selo': 'situacao' }, sub) : null,
         nAvisos ? h('span', { class: 'estado atencao', 'data-selo': 'alterado' }, 'alterado pelo escritório') : null,
-        L.mensagensAmbNovas(n, ambVisto()).length ? h('span', { class: 'estado amb', 'data-selo': 'ambiental' }, '📩 mensagem do Ambiental') : null,
+        L.novidadesAmb(n, ambVisto()).length ? h('span', { class: 'estado amb', 'data-selo': 'ambiental' }, L.mensagensAmbNovas(n, ambVisto()).length ? '📩 mensagem do Ambiental' : '📎 arquivo do Ambiental') : null,
+        n.amb && n.amb.arquivado ? h('span', { class: 'estado', 'data-selo': 'amb-arquivado' }, 'Ambiental: processo arquivado') : null,
         !n.srv ? h('span', { class: 'estado atencao' }, 'aguardando liberação') : null,
         foraDaCarteira(n.id) ? h('span', { class: 'estado atencao', 'data-selo': 'fora' }, 'fora da carteira do escritório') : null,
         n.srv && n.naoLiberadas.length ? h('span', { class: 'estado atencao' }, n.naoLiberadas.length + ' visita' + (n.naoLiberadas.length > 1 ? 's' : '') + ' não liberada' + (n.naoLiberadas.length > 1 ? 's' : '')) : null,
@@ -950,8 +1127,8 @@
   function cardMsgAmbiental() {
     const lista = L.negociosComMsgAmb(S.lista, ambVisto());
     if (!lista.length) return null;
-    return h('div', { class: 'card alerta-amb', id: 'card-amb' }, h('h2', null, '📩 Mensagem nova do Ambiental (' + lista.length + ')'),
-      lista.slice(0, 5).map((n) => { const m = L.mensagensAmbNovas(n, ambVisto())[0];
+    return h('div', { class: 'card alerta-amb', id: 'card-amb' }, h('h2', null, '📩 Novidade do Ambiental (' + lista.length + ')'),
+      lista.slice(0, 5).map((n) => { const m = L.novidadesAmb(n, ambVisto())[0];
         return h('button', { type: 'button', class: 'linha-acao', 'data-id': n.id, onclick: () => abrirFicha(n.id, 'funil') },
           h('strong', null, L.rotuloNegocio(n)), h('span', null, (m.de ? m.de + ' · ' : '') + m.quando)); }),
       lista.length > 5 ? h('button', { class: 'link', type: 'button', id: 'btn-amb-todas', onclick: () => { S.filtro = { busca: '', municipio: '', etapa: '', vencidas: false, ultimas: false, ambNovas: true }; mostrarTela('lista'); } }, 'Ver todas (' + lista.length + ')') : null);
@@ -1046,21 +1223,26 @@
         : h('div', { class: 'reg-acoes' }, botaoConcluir(n)));
   }
   /** Ficha: situação no CRM – Ambiental, mensagens e anotações (com quem recebeu). Marca as mensagens como vistas. (2.3.0) */
-  const TOM_AMB = { 'Novo': 'atencao', 'Recebido': 'ok', 'Em andamento': 'atencao', 'Aguardando vendedor': 'alerta', 'Concluído': 'ok' };
+  const TOM_AMB = { 'Novo': 'atencao', 'Recebido': 'ok', 'Em andamento': 'atencao', 'Aguardando vendedor': 'alerta', 'Concluído': 'ok', 'Processo arquivado': '' };
   function cardAmbientalFicha(n) {
     const notas = L.notasDoNegocio(n, 'ambiental');
     const a = n.amb;
-    if (!notas.length && !a) return null;
+    const envAmb = n.envios && n.envios.amb;
+    if (!notas.length && !a && !envAmb) return null;
     const novas = L.mensagensAmbNovas(n, ambVisto());
     const idsNovas = {};
     novas.forEach((m) => { idsNovas[m.id + '|' + m.em] = true; });
+    const arqNovos = {};
+    L.novidadesAmb(n, ambVisto()).forEach((x) => { if (x.arquivo) arqNovos[x.id] = true; });
     const resp = acoesDoNegocio(n).find((x) => x.atualizar);
     let sit = null;
     if (a && a.situacao) {
       const det = a.situacao === 'Novo' ? 'aguardando a equipe do Ambiental receber'
         : (a.por ? 'por ' + a.por : '') + (a.desde ? (a.por ? ' · ' : '') + a.desde : '');
       sit = h('div', { class: 'amb-sit', id: 'amb-situacao' }, h('span', { class: 'estado ' + (TOM_AMB[a.situacao] || ''), 'data-amb': a.situacao }, a.situacao), det ? ' ' + det : '',
-        a.resposta ? h('div', { class: 'ajuda' }, 'Sua anotação mais recente ainda não foi recebida pelo Ambiental.') : null);
+        a.arquivado ? h('div', { class: 'amb-arquivado', id: 'amb-arquivado' }, h('div', { class: 'acum-tit' }, 'Motivo do arquivamento'), h('div', null, a.arquivado.motivo),
+          h('div', { class: 'ajuda' }, 'Uma anotação nova não reabre sozinha: o Ambiental decide se retoma o processo.')) : null,
+        a.resposta && !a.arquivado ? h('div', { class: 'ajuda' }, 'Sua anotação mais recente ainda não foi recebida pelo Ambiental.') : null);
     } else if (notas.some((x) => x.pendente)) sit = h('div', { class: 'ajuda', id: 'amb-situacao' }, 'Aguardando o envio ao escritório.');
     const card = h('div', { class: 'card', id: 'ficha-ambiental' }, h('h2', null, 'Ambiental'), sit,
       a && a.mensagens.length ? h('div', { class: 'amb-msgs', id: 'amb-msgs' }, h('div', { class: 'acum-tit' }, 'Mensagens do Ambiental (a mais recente primeiro)'),
@@ -1068,6 +1250,8 @@
           h('div', { class: 'acum-cab' }, m.quando + (m.de ? ' · ' + m.de : '') + (idsNovas[m.id + '|' + m.em] ? ' · nova' : '')), h('div', { class: 'acum-txt' }, m.texto)))) : null,
       resp ? h('div', { class: 'reg-acoes' }, h('button', { class: 'btn primario', type: 'button', id: 'btn-responder-amb', onclick: () => iniciarVisita(n.id, resp.destino, { abrir: 'ambiental' }) }, 'Responder ao Ambiental'))
         : h('div', { class: 'ajuda' }, 'Para responder, escolha a etapa do negócio (Funil) e use a caixa “Informação para o Ambiental”.'),
+      listaArquivosAmb(n, arqNovos),
+      linhaEnvio(envAmb, 'Enviados ao Ambiental', 'envio-amb'),
       notas.length ? h('div', { class: 'acum-ant' }, h('div', { class: 'acum-tit' }, 'Informação para o Ambiental (' + notas.length + ')'), notas.map(linhaNota)) : null);
     marcarAmbVisto(n);
     return card;
@@ -1111,7 +1295,7 @@
         h('div', { class: 'filtros-linha' }, selMun, selEt),
         h('label', { class: 'check pequeno' }, chkV, h('span', null, 'Só ações vencidas ou de hoje')),
         h('label', { class: 'check pequeno' }, chkU, h('span', null, 'Últimas ações (abertas: vencidas, hoje, próximas, sem data)')),
-        chkA ? h('label', { class: 'check pequeno' }, chkA, h('span', null, 'Só com mensagem nova do Ambiental')) : null,
+        chkA ? h('label', { class: 'check pequeno' }, chkA, h('span', null, 'Só com novidade do Ambiental (mensagem ou arquivo)')) : null,
         h('button', { class: 'link', type: 'button', id: 'btn-limpar-filtros', hidden: !filtroAtivo(), onclick: () => { S.filtro = { busca: '', municipio: '', etapa: '', vencidas: false, ultimas: false }; renderLista(); } }, 'Limpar filtros')),
       h('div', { class: 'ajuda', id: 'lista-contagem' }),
       h('div', { id: 'lista-itens', class: 'lista-itens' }));
@@ -1182,6 +1366,7 @@
           mapa ? h('a', { class: 'btn', id: 'btn-mapa', href: mapa, target: '_blank', rel: 'noopener' }, '📍 Abrir no mapa') : null)),
       cardAvisos(L.avisosDoNegocio(avisosPend(), n), { id: 'ficha-avisos', titulo: 'Alterações do escritório neste negócio', comNegocio: false }),
       temEntrega ? cardEntrega(n, 'Arquivos recebidos de Projetos') : null,
+      cardEnvioEng(n),
       cardProjeto(n.projeto),
       cardAcaoFicha(n),
       situacao.length ? h('div', { class: 'card', id: 'ficha-situacao' }, h('h2', null, 'Situação'), situacao) : null,
@@ -1279,12 +1464,15 @@
   function cardAcumula(def, n) {
     const key = def.key;
     const abertos = S.draft.abertos || (S.draft.abertos = {});
-    const temNovo = temOwn(S.draft.valores, key) || !!S.draft.audios[key] || !!(S.rec && S.rec.key === key);
+    const temNovo = temOwn(S.draft.valores, key) || !!S.draft.audios[key] || !!(S.rec && S.rec.key === key)
+      || (key === 'ambiental' && (S.draft.anexos.some((a) => a.tipo === 'ambiental') || (S.draft.ambPontos || []).length > 0));
     const anteriores = n ? L.notasDoNegocio(n, key) : [];
     const det = h('details', { class: 'card acumula', id: 'acum-' + key, 'data-acumula': key, open: abertos[key] || temNovo ? true : null },
       h('summary', null, '＋ ' + def.rotulo + (anteriores.length ? ' (' + anteriores.length + ')' : '')),
       h('p', { class: 'ajuda nota-acum' }, NOTAS_ACUMULA[key] || ''),
       campoVoz(Object.assign({}, def, { rotulo: 'Nova anotação' }), {}),
+      key === 'ambiental' ? blocoAmbiental() : null,
+      key === 'ambiental' && n && n.envios && n.envios.amb ? linhaEnvio(n.envios.amb, 'Último envio ao Ambiental', 'visita-envio-amb') : null,
       anteriores.length ? h('div', { class: 'acum-ant' }, h('div', { class: 'acum-tit' }, 'Anotações anteriores (a mais recente primeiro)'), anteriores.map(linhaNota)) : null);
     det.addEventListener('toggle', () => { if (!!abertos[key] !== det.open) { abertos[key] = det.open; agendarRascunho(); } });
     return det;
@@ -1302,6 +1490,7 @@
     const entrando = novo || L.etapaDe(n) !== dest;
     const anexos = f.anexos ? blocoAnexos() : null;
     if (anexos && f.anexosObrig && entrando) anexos.querySelector('h2').append(' ', h('span', { class: 'obrig' }, 'obrigatório'));
+    if (anexos && n && n.envios && n.envios.eng) anexos.insertBefore(linhaEnvio(n.envios.eng, 'Último envio à engenharia', 'visita-envio-eng'), anexos.children[1] || null);
     montar(raiz,
       cardTopoVisita(),
       cardTituloVisita(n, novo, dest),
@@ -1367,8 +1556,11 @@
         arquivos.push({ chave: id + '/projeto.pdf', registroId: id, nome: 'projeto.pdf', mime: 'application/pdf', blob: S.draft.pdf.blob, bytes: S.draft.pdf.size });
         pdfMeta = { arquivo: 'projeto.pdf', nomeOriginal: S.draft.pdf.name, bytes: S.draft.pdf.size };
       }
+      const comAmb = defsForm.some((d) => d.key === 'ambiental');
+      const anexosDraft = S.draft.anexos.filter((a) => a.tipo !== 'ambiental' || comAmb);
+      const pontosAmb = comAmb ? (S.draft.ambPontos || []).slice(0, L.MAX_PONTOS_AMB) : [];
       const anexosMeta = [];
-      S.draft.anexos.forEach((a, i) => {
+      anexosDraft.forEach((a, i) => {
         const nome = L.nomeAnexoPacote(i, a.tipo, a.nomeOriginal, a.mime);
         arquivos.push({ chave: id + '/' + nome, registroId: id, nome, mime: a.mime, blob: a.blob, bytes: a.blob.size });
         anexosMeta.push({ arquivo: nome, tipo: a.tipo, nomeOriginal: a.nomeOriginal, bytes: a.blob.size, mime: a.mime });
@@ -1376,6 +1568,8 @@
       // só vão os campos tocados que aparecem no formulário da etapa; digitado e áudio podem coexistir (o escritório usa o texto do áudio e, se falhar, o digitado)
       const campos = {};
       defsForm.forEach((def) => { if (temOwn(S.draft.valores, def.key)) campos[def.key] = S.draft.valores[def.key]; });
+      // 2.4.0: anotação para o Ambiental só com arquivos e/ou pontos leva um texto padrão (o escritório troca pelo resumo)
+      if (comAmb && !String(campos.ambiental || '').trim() && !S.draft.audios.ambiental && (pontosAmb.length || anexosDraft.some((a) => a.tipo === 'ambiental'))) campos.ambiental = L.SEM_TEXTO_AMB;
       if (entrando) campos.etapa = dest; // dentro da mesma etapa a etapa não é tocada (a situação "Projeto Pronto" não volta a "Aguardando")
       const gps = gpsDoRegistro();
       const reg = {
@@ -1388,6 +1582,7 @@
         status: 'pendente', enviados: {}, tentativas: 0, ultimoErro: '', bytes: arquivos.reduce((s, a) => s + a.bytes, 0),
       };
       if (anexosMeta.length) reg.anexos = anexosMeta;
+      if (pontosAmb.length) reg.ambPontos = pontosAmb;
       if (f.gps && S.draft.presenca === 'distancia') reg.presenca = 'distancia';
       await DB.salvarRegistro(reg, arquivos);
       S.registros.push(reg);
@@ -1432,7 +1627,7 @@
   }
   const metaParaEnvio = (r) => ({ esquema: r.esquema, id: r.id, tipoRegistro: r.tipoRegistro, versaoApp: r.versaoApp, nomeRelatorio: r.nomeRelatorio, vendedor: r.vendedor, criadoEm: r.criadoEm,
     negocioId: r.negocioId, prospectNovo: r.prospectNovo, identificacao: r.identificacao, gps: r.gps, presenca: r.presenca, campos: r.campos, audios: r.audios, pdf: r.pdf, anexos: r.anexos, fluxo: r.fluxo,
-    origem: r.origem, lancadoPor: r.lancadoPor, dataVisita: r.dataVisita, dataVisitaSemHora: r.dataVisitaSemHora });
+    origem: r.origem, lancadoPor: r.lancadoPor, dataVisita: r.dataVisita, dataVisitaSemHora: r.dataVisitaSemHora, ambPontos: r.ambPontos, uso: r.uso });
 
   async function enviarRegistro(reg) {
     const arqs = await DB.arquivosDoRegistro(reg.id);
@@ -1651,7 +1846,7 @@
     const mapa = srvVisitasPorId();
     const ids = {};
     S.registros.forEach((r) => { ids[r.id] = true; });
-    const locais = S.registros.map((r) => ({ r, sv: mapa[r.id], ms: Date.parse(r.criadoEm) || 0 }));
+    const locais = S.registros.filter((r) => !(r.tipoRegistro === 'uso' && r.status === 'enviado')).map((r) => ({ r, sv: mapa[r.id], ms: Date.parse(r.criadoEm) || 0 }));
     const soSrv = S.srv.visitas.filter((v) => !ids[v.id]).map((v) => ({ r: null, sv: v, ms: L.parseQuando(v.quando) }));
     return locais.concat(soSrv).sort((a, b) => b.ms - a.ms);
   }
@@ -1713,6 +1908,7 @@
       : r.origem === 'escritorio'
         ? 'Lançamento do escritório · visita de ' + new Date(r.dataVisita).toLocaleDateString('pt-BR') + (r.dataVisitaSemHora ? '' : ' ' + new Date(r.dataVisita).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })) + ' · ' + L.fmtBytes(r.bytes || 0)
         : r.tipoRegistro === 'acao' ? quando + ' · próxima ação marcada como concluída'
+        : r.tipoRegistro === 'uso' ? quando + ' · ' + (r.uso && r.uso.acao === 'imprimir' ? 'impressão' : 'encaminhamento') + ' de "' + ((r.uso && r.uso.arquivo) || '') + '"'
         : quando + etapaTxt + ' · ' + L.fmtBytes(r.bytes || 0) + (r.gps ? (r.gps.manual ? ' · ponto digitado' : ' · GPS ±' + r.gps.acuraciaM + ' m') : r.presenca === 'distancia' ? ' · à distância' : '') + (r.limpo ? ' · arquivos já no escritório' : '');
     return h('div', { class: 'card reg', 'data-id': id },
       h('div', { class: 'reg-nome' }, r ? r.nomeRelatorio : tituloVisitaSrv(sv)),

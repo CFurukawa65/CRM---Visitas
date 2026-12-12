@@ -1,4 +1,6 @@
-/* logic.js — regras puras do app CRM Copasul do vendedor (sem DOM). 2.3.0 — CRM – Ambiental: situação, quem recebeu e mensagens do Ambiental na ficha.
+/* logic.js — regras puras do app CRM Copasul do vendedor (sem DOM). 2.4.0 — caixa do Ambiental com arquivos e pontos de GPS; arquivos do Ambiental;
+ * Encaminhar/Imprimir registrados; último envio à engenharia e ao Ambiental; processo arquivado.
+ * 2.3.0 — CRM – Ambiental: situação, quem recebeu e mensagens do Ambiental na ficha.
  * 2.2.0 — funil de 8 etapas; anexos para a engenharia (PDF, Office, DWG…),
  * anotações que se acumulam (Ambiental e Detalhes do cliente) e "Últimas ações" com o botão Concluída.
  * Roda no navegador (window.Logic) e no node (module.exports), para poder ser testado.
@@ -9,7 +11,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  const APP_VERSAO = '2.3.0';
+  const APP_VERSAO = '2.4.0';
   const MESES = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
 
   /* ---------- funil: as 8 etapas (nomes oficiais, iguais aos do Processador) ---------- */
@@ -321,6 +323,7 @@
   /** Nome do arquivo no pacote: anexo_01.kml, anexo_02.jpg… (só caracteres aceitos pelo recebedor). */
   function nomeAnexoPacote(i, tipo, nomeOriginal, mime) {
     const o = String(nomeOriginal || '').toLowerCase();
+    if (tipo === 'ambiental') { const e = String(mime || '').toLowerCase() === 'image/jpeg' ? 'jpg' : extDe(o); return 'anexo_' + (i < 9 ? '0' : '') + (i + 1) + '.' + (e === 'jpeg' ? 'jpg' : e); }
     let ext = tipo === 'engenharia' ? extDe(o) : tipo === 'foto' ? 'jpg' : tipo === 'kml' ? (/\.kmz$/.test(o) ? 'kmz' : 'kml') : /\.csv$/.test(o) ? 'csv' : /\.xls$/.test(o) && !/\.xlsx$/.test(o) ? 'xls' : 'xlsx';
     return 'anexo_' + (i < 9 ? '0' : '') + (i + 1) + '.' + ext;
   }
@@ -543,7 +546,8 @@
   /* ---------- anotações que se acumulam e situação da próxima ação (2.2.0) ---------- */
   const ACUMULA = ['ambiental', 'detalhes_cliente'];
   const ACAO_CONCLUIDA = 'Concluída';
-  const ehAcaoReg = (r) => !!r && r.tipoRegistro === 'acao';
+  /** Registro leve, sem visita: "acao" (ação concluída) e "uso" (arquivo encaminhado/impresso, 2.4.0). */
+  const ehAcaoReg = (r) => !!r && (r.tipoRegistro === 'acao' || r.tipoRegistro === 'uso');
   /** Referência da próxima ação (texto + data): a MESMA conta do Processador (eaRefAcao_). O escritório só aceita "Concluída" para a ação que ele conhece. */
   function refAcao(texto, data) {
     const t = semAcento(texto).replace(/\s+/g, ' ').trim();
@@ -584,24 +588,27 @@
     });
 
   /* ---------- CRM – Ambiental (2.3.0) ---------- */
-  const SITUACOES_AMB = ['Novo', 'Recebido', 'Em andamento', 'Aguardando vendedor', 'Concluído'];
+  const SITUACOES_AMB = ['Novo', 'Recebido', 'Em andamento', 'Aguardando vendedor', 'Concluído', 'Processo arquivado'];
   /** O que o escritório mandou sobre o Ambiental: { situacao, por, desde, novas, resposta, mensagens: [{ id, em, quando, de, texto }] } ou null. */
   function ambDoServidor(a) {
     if (!a || typeof a !== 'object' || Array.isArray(a)) return null;
     const situacao = SITUACOES_AMB.indexOf(a.situacao) >= 0 ? a.situacao : '';
     const mensagens = (Array.isArray(a.mensagens) ? a.mensagens : []).filter((m) => m && typeof m === 'object' && m.texto).slice(0, 40)
       .map((m) => ({ id: String(m.id || ''), em: String(m.em || ''), quando: String(m.quando || ''), de: String(m.de || ''), texto: String(m.texto) }));
-    if (!situacao && !mensagens.length) return null;
-    return { situacao, por: String(a.por || ''), desde: String(a.desde || ''), novas: Number(a.novas) > 0 ? Math.floor(Number(a.novas)) : 0, resposta: a.resposta === true, mensagens };
+    const arquivos = arquivosAmbDoServidor(a.arquivos);
+    const arq = a.arquivado && typeof a.arquivado === 'object' && a.arquivado.motivo
+      ? { por: textoCurto(a.arquivado.por, 80), quando: String(a.arquivado.quando || ''), motivo: String(a.arquivado.motivo).slice(0, 1000) } : null;
+    if (!situacao && !mensagens.length && !arquivos.length && !arq) return null;
+    return { situacao, por: String(a.por || ''), desde: String(a.desde || ''), novas: Number(a.novas) > 0 ? Math.floor(Number(a.novas)) : 0, resposta: a.resposta === true, mensagens, arquivos, arquivado: arq };
   }
   /** Mensagens do Ambiental que o vendedor ainda não viu (visto: { idNegocio: 'yyyy-MM-dd HH:mm:ss' da última vista }). */
   function mensagensAmbNovas(n, visto) {
     const ult = (visto && n && visto[n.id]) || '';
     return n && n.amb ? n.amb.mensagens.filter((m) => m.em > ult) : [];
   }
-  const negociosComMsgAmb = (lista, visto) => lista.filter((n) => mensagensAmbNovas(n, visto).length > 0);
+  const negociosComMsgAmb = (lista, visto) => lista.filter((n) => novidadesAmb(n, visto).length > 0);
   /** Momento da mensagem mais recente do negócio (para marcar como vista ao abrir a ficha). */
-  const ultimaMsgAmb = (n) => (n && n.amb ? n.amb.mensagens.reduce((m, x) => (x.em > m ? x.em : m), '') : '');
+  const ultimaMsgAmb = (n) => (n && n.amb ? n.amb.mensagens.concat(n.amb.arquivos || []).reduce((m, x) => (x.em > m ? x.em : m), '') : '');
   const acaoDoServidor = (a) => (a && typeof a === 'object' && a.status === ACAO_CONCLUIDA
     ? { status: ACAO_CONCLUIDA, em: String(a.em || ''), por: String(a.por || ''), ref: String(a.ref || '') } : null);
   function quandoLocal(iso) {
@@ -703,7 +710,7 @@
         campos: Object.assign({}, n.campos || {}), projeto: n.projeto || null, entrega: n.entrega || null, solicitadoEm: n.solicitado_em || '',
         historico: n.historico || [], nVisitas: n.n_visitas || 0, primeira: n.primeira || '', ultima: n.ultima || '',
         srv: true, provisorio: false, regs: [], ultimaMs: parseQuando(n.ultima),
-        notas: { ambiental: notasDoServidor(n.ambiental), detalhes_cliente: notasDoServidor(n.detalhes_cliente) }, acao: acaoDoServidor(n.acao), amb: ambDoServidor(n.amb),
+        notas: { ambiental: notasDoServidor(n.ambiental), detalhes_cliente: notasDoServidor(n.detalhes_cliente) }, acao: acaoDoServidor(n.acao), amb: ambDoServidor(n.amb), envios: enviosDoServidor(n.envios),
         acaoLocal: null, pendentes: { ambiental: [], detalhes_cliente: [] } };
     });
     registros.slice().sort((a, b) => Date.parse(a.criadoEm) - Date.parse(b.criadoEm)).forEach((r) => {
@@ -753,7 +760,7 @@
       if (f.municipio && semAcento(n.municipio) !== semAcento(f.municipio)) return false;
       if (f.etapa && etapaDe(n) !== canonEtapa(f.etapa)) return false;
       if (f.vencidas && !(acaoVencida((n.campos || {}).proxima_acao_data, hoje) && acaoAberta(n, hoje))) return false;
-      if (f.ambNovas && !mensagensAmbNovas(n, f.ambVisto).length) return false;
+      if (f.ambNovas && !novidadesAmb(n, f.ambVisto).length) return false;
       if (termos.length) {
         const palha = semAcento([n.cliente, n.fazenda, n.municipio, n.telefone, String(n.telefone || '').replace(/\D/g, '')].join(' '));
         if (!termos.every((t) => palha.indexOf(t) >= 0)) return false;
@@ -936,6 +943,83 @@
   /** Tipos que o navegador pode executar como página: são baixados como arquivo comum. */
   const executaNoNavegador = (mime) => /^(text\/html|text\/xml|application\/xml|application\/xhtml\+xml|image\/svg\+xml)$/.test(mimeBase(mime));
 
+  /* ---------- 2.4.0 (B2): Ambiental arquivado, arquivos do Ambiental, envios, pontos de GPS, Encaminhar/Imprimir ---------- */
+  const AMB_ARQUIVADO = 'Processo arquivado';
+  /** Texto que vai quando a anotação para o Ambiental só tem arquivos e/ou pontos (o escritório troca pelo resumo). */
+  const SEM_TEXTO_AMB = 'Anexos para o Ambiental.';
+  const MAX_PONTOS_AMB = 20;
+  const textoCurto = (s, max) => String(s == null ? '' : s).replace(/[\u0000-\u001f\u007f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+  /** Arquivos que o Ambiental mandou: só os de id válido (o recebedor confere de novo antes de entregar). */
+  function arquivosAmbDoServidor(lista) {
+    return (Array.isArray(lista) ? lista : []).filter((a) => a && typeof a === 'object' && ehTextoId(a.id) && /^[A-Za-z0-9_-]{10,100}$/.test(a.id) && a.nome).slice(0, 60)
+      .map((a) => ({ id: String(a.id), nome: textoCurto(a.nome, 160), bytes: Number(a.bytes) > 0 ? Number(a.bytes) : 0, mime: textoCurto(a.mime, 120), em: String(a.em || ''), quando: String(a.quando || ''), de: textoCurto(a.de, 80) }));
+  }
+  /** Último envio de arquivos à engenharia / ao Ambiental: { eng, amb } com { quando, por, pendente, itens: [{ nome, recusado }], pontos }. */
+  function enviosDoServidor(e) {
+    if (!e || typeof e !== 'object' || Array.isArray(e)) return null;
+    const um = (x) => (x && typeof x === 'object' ? {
+      quando: String(x.quando || ''), por: textoCurto(x.por, 80), pendente: x.pendente === true, pontos: Number(x.pontos) > 0 ? Math.floor(Number(x.pontos)) : 0,
+      itens: (Array.isArray(x.itens) ? x.itens : []).filter((i) => i && i.nome).slice(0, 30).map((i) => ({ nome: textoCurto(i.nome, 160), recusado: i.recusado === true })),
+    } : null);
+    const o = { eng: um(e.eng), amb: um(e.amb) };
+    return o.eng || o.amb ? o : null;
+  }
+  /** "11/12/2026 10:05 · Planta.dwg, Área.kml · Memorial.docx (recusado)" */
+  function textoEnvio(x) {
+    if (!x) return '';
+    const nomes = x.itens.map((i) => i.nome + (i.recusado ? ' (recusado por segurança)' : ''));
+    if (x.pontos) nomes.push(x.pontos + (x.pontos === 1 ? ' ponto de GPS' : ' pontos de GPS'));
+    return [x.quando, nomes.join(', ')].filter(Boolean).join(' · ');
+  }
+  /** Novidades do Ambiental ainda não vistas: mensagens e arquivos (a mais recente primeiro). */
+  function novidadesAmb(n, visto) {
+    const ult = (visto && n && visto[n.id]) || '';
+    if (!n || !n.amb) return [];
+    return mensagensAmbNovas(n, visto).concat((n.amb.arquivos || []).filter((a) => a.em > ult).map((a) => ({ id: a.id, em: a.em, quando: a.quando, de: a.de, texto: 'Arquivo: ' + a.nome, arquivo: true })))
+      .sort((a, b) => (a.em < b.em ? 1 : a.em > b.em ? -1 : 0));
+  }
+  /** Chave do arquivo do Ambiental guardado no aparelho (um por arquivo, permanente enquanto o Ambiental não retirar). */
+  const chaveAmb = (negocioId, idArq) => negocioId + '/amb_' + idArq;
+  const ambPendente = (n, guardados) => (n && n.amb && n.amb.arquivos ? n.amb.arquivos.filter((a) => { const g = guardados[chaveAmb(n.id, a.id)]; return !g || g.id !== a.id; }) : []);
+  /** Imprimir: só PDF e imagem. */
+  const podeImprimir = (mime) => abreNoNavegador(mime);
+  /** Celular/tablet (toque) × computador: muda só o jeito de imprimir. */
+  const ehCelular = (ua, toque) => /Android|iPhone|iPad|iPod|Mobile/i.test(String(ua || '')) || toque === true;
+  /** Ponto de GPS para o Ambiental: { rotulo, lat, lng, prec, em } ou null. */
+  function pontoAmb(lat, lng, prec, rotulo, em) {
+    if (typeof lat !== 'number' || typeof lng !== 'number' || !isFinite(lat) || !isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180 || (lat === 0 && lng === 0)) return null;
+    return { rotulo: textoCurto(rotulo, 40), lat: Math.round(lat * 1e6) / 1e6, lng: Math.round(lng * 1e6) / 1e6, prec: typeof prec === 'number' && isFinite(prec) && prec >= 0 ? Math.round(prec) : null, em: String(em || '') };
+  }
+  /** Graus, minutos e segundos (igual ao CRM – Ambiental): -21.512345 → 21°30'44,4"S. */
+  function gms(v, pos, neg) {
+    const a = Math.abs(v);
+    let g = Math.floor(a), m = Math.floor((a - g) * 60), s = Math.round(((a - g) * 60 - m) * 600) / 10;
+    if (s >= 60) { s = 0; m += 1; }
+    if (m >= 60) { m = 0; g += 1; }
+    return g + '°' + ('0' + m).slice(-2) + "'" + (s < 10 ? '0' : '') + s.toFixed(1).replace('.', ',') + '"' + (v < 0 ? neg : pos);
+  }
+  /** Anexo da caixa do Ambiental: as mesmas regras do "Anexar arquivos" da engenharia; o destino é o Ambiental. */
+  function classificarAmbiental(nome, mime, bytes) {
+    const c = classificarArquivo(nome, mime, bytes);
+    return c.erro ? c : Object.assign({}, c, { foto: c.tipo === 'foto', tipo: 'ambiental' });
+  }
+  /** Registro leve "uso": Encaminhar ou Imprimir um arquivo (vai para o histórico do negócio). */
+  function registroUso(o) {
+    return {
+      esquema: 1, id: o.id, versaoApp: APP_VERSAO, tipoRegistro: 'uso',
+      nomeRelatorio: (o.acao === 'imprimir' ? 'Arquivo impresso - ' : 'Arquivo encaminhado - ') + textoCurto(o.nomeNegocio, 120),
+      vendedor: o.vendedor, criadoEm: o.criadoEm, negocioId: o.negocioId, prospectNovo: false,
+      identificacao: { cliente: o.cliente || '', fazenda: o.fazenda || '', municipio: o.municipio || '', telefone: '', porVoz: {} },
+      gps: null, campos: {}, audios: {}, pdf: null, uso: { acao: o.acao, origem: o.origem, arquivo: textoCurto(o.arquivo, 160) },
+      status: 'pendente', enviados: {}, tentativas: 0, ultimoErro: '', bytes: 0,
+    };
+  }
+  /** Não repete o mesmo uso (mesmo arquivo, mesma ação) dentro de 10 minutos. */
+  function usoRepetido(registros, negocioId, acao, arquivo, agoraMs) {
+    return (registros || []).some((r) => r && r.tipoRegistro === 'uso' && r.negocioId === negocioId && r.uso && r.uso.acao === acao && r.uso.arquivo === textoCurto(arquivo, 160)
+      && agoraMs - (Date.parse(r.criadoEm) || 0) < 10 * 60000);
+  }
+
   /* ---------- carteira permanente (2.1.0): o aparelho guarda todos os negócios do vendedor e só baixa o que mudou ---------- */
   const SYNC_FAIXAS_POR_PEDIDO = 6;       // faixas de negócios que vêm em cada pedido ao recebedor
   const SYNC_RETIRADA_MIN = 5;            // a partir de tantas retiradas de uma vez...
@@ -1045,5 +1129,7 @@
     EXT_ENGENHARIA, classificarArquivo, erroConteudo, nomesNoZip,
     ACUMULA, ACAO_CONCLUIDA, refAcao, acaoDoNegocio, acaoAberta, ultimasAcoes, notasDoNegocio, semAcumula,
     SITUACOES_AMB, ambDoServidor, mensagensAmbNovas, negociosComMsgAmb, ultimaMsgAmb,
+    AMB_ARQUIVADO, SEM_TEXTO_AMB, MAX_PONTOS_AMB, arquivosAmbDoServidor, enviosDoServidor, textoEnvio, novidadesAmb, chaveAmb, ambPendente,
+    podeImprimir, ehCelular, pontoAmb, gms, classificarAmbiental, registroUso, usoRepetido,
   };
 });

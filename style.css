@@ -176,3 +176,10 @@ details.card.acumula > summary::-webkit-details-marker { display: none; }
 .neg-com-acao .concluir { justify-self: end; }
 .neg-acao.feita { color: var(--verde); }
 #ficha-acao .estado { display: inline-block; margin-top: 6px; }
+/* 2.4.0 — caixa do Ambiental com arquivos e pontos; arquivos do Ambiental; envios; impressão */
+.amb-anexos { margin: 10px 0 4px; display: grid; gap: 8px; }
+.amb-pontos { display: grid; gap: 8px; }
+.amb-arquivado { margin-top: 8px; padding: 8px 10px; border-radius: 10px; background: #f1f1f1; border: 1px solid #d9d9d9; white-space: pre-wrap; overflow-wrap: anywhere; }
+.amb-arqs { margin: 10px 0; }
+.envio-linha { margin: 8px 0; padding: 8px 10px; border-radius: 10px; background: #f6f8f6; border: 1px dashed var(--linha); font-size: 14px; overflow-wrap: anywhere; }
+.quadro-impressao { position: fixed; right: 0; bottom: 0; width: 1px; height: 1px; border: 0; opacity: 0; pointer-events: none; }
