@@ -1,7 +1,7 @@
-/* sw.js — app do vendedor 2.3.0. REDE PRIMEIRO: com sinal, o aparelho abre sempre a versão publicada no GitHub;
+/* sw.js — app do vendedor 2.4.0. REDE PRIMEIRO: com sinal, o aparelho abre sempre a versão publicada no GitHub;
  * sem sinal (ou com a rede lenta demais), abre a última cópia guardada no aparelho.
  * Até a 2.1.0 era "cache primeiro" e o celular podia ficar preso numa versão antiga. Troque a VERSAO a cada nova versão do app. */
-const VERSAO = 'crm-copasul-2.3.0';
+const VERSAO = 'crm-copasul-2.4.0';
 const ARQUIVOS = ['./', './index.html', './style.css', './funil.css', './logic.js', './app.js', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'];
 const ESPERA_REDE_MS = 4000; // rede fraca no campo: depois disso abre a cópia guardada (e a rede continua atualizando a cópia)
 
